@@ -10,7 +10,7 @@ Raw Text
   ▼  [Frontend: en_us_x_embedded_valerian_vocoded.pipeline.pb]
   │  SentenceBoundary (sb_model.bin: SBM0/ME00)
   │  -> Rewrite (regexp_rewrite_embedded.pb, punctuation.pb)
-  │  -> TextNorm / Verbalizer (OpenFst .far, lettuce_model.fb)
+  │  -> TextNorm / Verbalizer (OpenFst .far, lettuce_model.fb, en_morphology)
   │  -> Lexicon + Disambiguation (en_us.hlex.bin: TTS0, HCM0/VSM0, g2p_*.fst)
   │  -> OOV Loanwords (universal_carrier_pigeon_model.tflite)
   │
@@ -32,7 +32,36 @@ Raw Text
 
 ---
 
-## 2. Phonology & `AddSpecification` Feature Layout (`burdock_model.params.pb`)
+## 2. Reversed Text Frontend: `en_us.hlex.bin` (`HamlexTtsLexiconDataFb`)
+
+`en_us.hlex.bin` (`5,117,744 B`, FlatBuffer magic `TTS0`, root `0x1c`, vtable `@0x08` with 8 fields) is completely decoded and integrated in pure Python inside `gtts.py`:
+
+- **Embedded `marisa::Trie` (`LoudsTrie`) Format:**
+  - Standard `s-yata/marisa-trie` binary framing (`"We love Marisa.\0"`, `louds`/`term`/`link` `BitVector`s with `12 B` `RankIndex`, `bases`, `FlatVector` `extras`, `Tail`, recursive `next_trie_` levels using `ReverseKey` so `depth=0` is reversed on restore while `depth >= 1` is already forward leaf-to-root, `12 B` `Cache`, `num_l1`, `cfg`).
+- **Root Table Fields:**
+  - `field 0 / 1`: `"en"` / `"US"`.
+  - `field 2` (`@0x31d774`, `EntryListMap`):
+    - `f0` (`@0x342f18`, `1,697,816 B`): `Words` `marisa::Trie` (`653,376` terminal keys, depths `0..3`).
+    - `f1` (`@0x33e714`, `18,427 B`): varint/bitmask-packed entry payloads (`mask` bits: `0=EntryReference` two varints, `2=WordLabels` sentinel-bit varint32 array, `3=Syntax` 1 byte, `4=LanguageOfOrigin` 1 byte, `5=PhrasePronunciations`; single-varint slice is an entry-ID alias). Multiple sub-entries can pack sequentially inside one offset span.
+    - `f2` (`@0x31d784`, `135,045 B`): `ListOffsets` (`elias_fano::Decoder`, 9-byte `Options` header `03 01 c1 f0 27 fb 8f 01 00` -> `size=653,377`, `universe=18,427`, `low_bits=0`, `high_bits` `83,976 B`, `select1` `51,060 B`; `offset[i] = select1(i) - i`).
+  - `field 3` (`@0x6b88`, `TtsLexiconPronunciationListDataFb` -> `PronunciationListDecoder`):
+    - `f0` (`@0x181a60`, `1,686,792 B`): `Prons` `marisa::Trie` (`522,700` terminal keys, depths `0..4`).
+    - `f1` (`@0x18195c`, `SmallStringVectorFb`): `59` `uint16` offsets + `116 B` UTF-8 string buffer defining **58 pronunciation symbols**: `['.', 'sil', '@-', 'n', ..., 'D']` (stress encoded directly in vowels via `"` = primary `101`, `%` = secondary `102`, `-` = unstressed `100`).
+    - `f2` (`@0x6ba0`, `ShrunkArrayFb`): inline `16 B` `ShrunkArrayHeader` at `+0x04` (`width3=19`, `is_shared=0`) + `1,551,768 B` 19-bit packed array (`653,376` slots) mapping `word_id -> pron_id` (`522,700` = sentinel/none).
+    - **Pronunciation Byte Encoding (`SymbolFinderVisitor` + `SymbolDecoderVisitor`):**
+      - `0x00`: separates pronunciation lists (homographs, e.g. `read` -> `r\ E" d` | `r\ i:" d`)
+      - `0x01`: separates pronunciation variants within a list (e.g. `the` -> `D i:"` vs `D @-`, `a` -> `eI"` vs `@-`)
+      - `0x03`: syllable boundary (`syms[0] == '.'`)
+      - `0x04`: `sil` (`syms[1]`)
+      - `b >= 4`: `syms[b - 3]` (`add $0xfd`)
+  - `field 4` (`@0x18fc`, `SparseIntToIntMapFb`): `f0` (`@0x4ecc`, `7,331 B` Elias-Fano keys) + `f1` (`@0x1908`, `ShrunkArrayFb` `width3=20`, `is_shared=0`, `13,736 B` values).
+  - `field 5` (`@0x90`, `6,248 B`): `WordLabels` `marisa::Trie` (`457` keys, `tail=1,532 B`).
+  - `field 6` (`@0x40`): `LanguageOfOrigin` `SmallStringVectorFb` (`de, el, es, fil, fr, hi, it, ms, nb, nl, pl, pt, sv`).
+  - `field 7`: scalar `58`.
+
+---
+
+## 3. Phonology & `AddSpecification` Feature Layout (`burdock_model.params.pb`)
 
 - **Phoneme Set (`en_us_phonology.pb`):** 40 speech phonemes + `sil` = **41 symbols** (Google X-SAMPA).
 - **Verified Feature Column Ordering Rule (from live tensor dump & `burdock_model.params.pb`):**
@@ -53,7 +82,7 @@ Raw Text
 
 ---
 
-## 3. `burdock_valerian_model.tflite` & Verified Custom Ops
+## 4. `burdock_valerian_model.tflite` & Verified Custom Ops
 
 All 84 ops and 191 tensors are straight-line (no control flow), with 37 symmetric single-scale `INT8` weights (`zero_point=0`) and `FLOAT32` activations/biases.
 
@@ -70,7 +99,7 @@ All 84 ops and 191 tensors are straight-line (no control flow), with 37 symmetri
 
 ---
 
-## 4. `Vocaine` DSP Vocoder (`[190]` -> 24 kHz PCM)
+## 5. `Vocaine` DSP Vocoder (`[190]` -> 24 kHz PCM)
 
 Frame vector `[F, 1, 49]` channels: `0..39` MCEP, `40..46` 7-band linear BAP, `47` `ln(F0)` (`Hz`), `48` `VUV` (centered around **`0.0`**, `[-1.1, +1.1]`).
 Disassembly of `Vocaine` (`0x6953b0`, `0x692280`, `0x692540`, `0x692790`, `0x68b8e0`, `0x690310`) verified:
@@ -87,11 +116,16 @@ Disassembly of `Vocaine` (`0x6953b0`, `0x692280`, `0x692540`, `0x692790`, `0x68b
 
 ---
 
-## 5. Vendor Components Not Yet Reversed (Next Target)
+## 6. Vendor Components Not Yet Reversed (Next Targets)
 
-1. **Text Frontend (`en_us_x_embedded_valerian_vocoded.pipeline.pb`):**
-   - `en_us.hlex.bin` (`TTS0` lexicon), `sb_model.bin` (`SBM0`/`ME00`), `homographs_model_en_us_embedded.bin` (`HCM0`/`ME00`), `variant_selection_model_en_us_embedded.bin` (`VSM0`/`ME00`), `lettuce_model.fb`, `en_morphology` (SAFT), Google-compacted `.far` / `g2p_m3_syls0_stress0_en-US.fst`, `regexp_rewrite_embedded.pb`, `punctuation.pb`, and `universal_carrier_pigeon_model.tflite`.
-2. **Minor Phase-1 Parity Items:**
+1. **Remaining Text Frontend (`en_us_x_embedded_valerian_vocoded.pipeline.pb`):**
+   - **MaxEnt Classifiers (`ME00` + `marisa::Trie`):** `sb_model.bin` (`48,704 B`, `SBM0`), `homographs_model_en_us_embedded.bin` (`398,448 B`, `HCM0`) + `disambiguation_rules_en_us.pb` (`317,058 B`), `variant_selection_model_en_us_embedded.bin` (`221,608 B`, `VSM0`) + `variant_overrides_en_us.pb` (`1,525 B`).
+   - **OOV Pronunciation & Syllabification/Stress:** `g2p_m3_syls0_stress0_en-US.fst` (`694,160 B`, `split_compactor_standard_flt16_weight_comp_tropical`), `affixes_en_us_android.far` (`36,782 B`), `DefaultStresser`, `MaxOnsetSyllabifier`.
+   - **Text Normalization / Verbalization / POS:** `regexp_rewrite_embedded.pb`, `punctuation.pb`, `lettuce_model.fb` (`1,935,664 B`), `lettuce_classify_embedded_us_generated_android.far` (`2,923,593 B`), `verbalize_embedded_android.far` (`2,342,559 B`), `roman_numeral_android.far`, `en_morphology` (`2,753,822 B` SAFT), `en_us_pronounce.far`, `universal_carrier_pigeon_model.tflite` (optional multilingual loanwords).
+2. **Minor Phase-1/2 Parity Items:**
    - `HybridFullyConnected` dynamic per-tensor INT8 input quantization (currently `FLOAT32` matmul; causes `±1` frame differences on ~4 phonemes).
-   - `DspEngine::SynthesizeMatched_Ref` high-band noise scaling (`-6 dB` noise floor) & `DynamicRangeCompression`.
-   - Exact `word` scalars `word[94, 97, 98]` (currently approximated via content-word counts).
+   - `DspEngine::SynthesizeMatched_Ref` high-band noise floor (`-6 dB`) & `DynamicRangeCompression`.
+   - Exact `word` scalars `word[94, 97, 98]` (currently approximated via content-word counts) and full `Syntax` -> POS mapping.
+3. **Phase 1 & Phase 2 Ports:**
+   - Reference C11 port validated bit-for-bit against `gtts.py` / `libchrometts.so`.
+   - Zero-dependency static C11 engine (`musl` / `zig cc`) with NEON/AVX2 SIMD for `amd64` and `aarch64`.

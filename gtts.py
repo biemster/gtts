@@ -3,15 +3,17 @@ r"""
 gtts.py - Phase 0 Pure-Python/NumPy Reference Pipeline for burdock_valerian_model.
 
 Usage:
-    ./gtts.py en-us-x-multi out_burdock --text "good morning this is a test of the speech engine" --inspect-frames --out test_cal.wav
-    ./gtts.py en-us-x-multi out_burdock --text "hello world" --speaker hol --stdout | aplay -r24000 -fFLOAT_LE -c1
+    ./gtts.py en-us-x-multi out_burdock --text "good morning this is a test of the speech engine" --inspect-frames --out test_hlex.wav
+    ./gtts.py en-us-x-multi out_burdock --text "the quick brown fox jumps over a lazy dog" --stdout | aplay -r24000 -fFLOAT_LE -c1
 """
 
 import argparse
+import bisect
 import json
 import math
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import wave
@@ -62,6 +64,369 @@ def safe_str(b: bytes) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Pure-Python MARISA-Trie + Hamlex (en_us.hlex.bin) Decoder
+# ---------------------------------------------------------------------------
+class BitVec:
+    def __init__(self, units, size: int, num_1s: int):
+        self.units = units
+        self.size = size
+        self.num_1s = num_1s
+        self.pref1 = [0]
+        acc = 0
+        for u in units:
+            acc += u.bit_count()
+            self.pref1.append(acc)
+
+    def bit(self, i: int) -> int:
+        return (self.units[i >> 6] >> (i & 63)) & 1
+
+    def rank1(self, i: int) -> int:
+        w, rem = i >> 6, i & 63
+        res = self.pref1[w]
+        if rem:
+            res += (self.units[w] & ((1 << rem) - 1)).bit_count()
+        return res
+
+    def select1(self, k: int) -> int:
+        w = bisect.bisect_right(self.pref1, k) - 1
+        rem, u = k - self.pref1[w], self.units[w]
+        for bp in range(64):
+            if (u >> bp) & 1:
+                if rem == 0:
+                    return (w << 6) + bp
+                rem -= 1
+        raise IndexError(k)
+
+    def select0(self, k: int) -> int:
+        lo, hi = 0, len(self.pref1) - 1
+        while lo + 1 < hi:
+            mid = (lo + hi) >> 1
+            if (mid << 6) - self.pref1[mid] <= k:
+                lo = mid
+            else:
+                hi = mid
+        rem = k - ((lo << 6) - self.pref1[lo])
+        u = (~self.units[lo]) & 0xFFFFFFFFFFFFFFFF
+        for bp in range(64):
+            if (u >> bp) & 1:
+                if rem == 0:
+                    return (lo << 6) + bp
+                rem -= 1
+        raise IndexError(k)
+
+
+class MarisaLevel:
+    def __init__(self, buf: memoryview, off: int, has_header: bool = True):
+        p = off + (16 if has_header else 0)
+        if has_header and bytes(buf[off:off + 16]) != b"We love Marisa.\x00":
+            raise ValueError("Invalid MARISA header")
+
+        def read_vec(fmt_sz: int, fmt_ch: str | None = None):
+            nonlocal p
+            nb = struct.unpack_from("<Q", buf, p)[0]
+            p += 8
+            start = p
+            p += nb + ((-nb) & 7)
+            if fmt_ch:
+                return struct.unpack_from(f"<{nb // fmt_sz}{fmt_ch}", buf, start)
+            return buf[start:start + nb]
+
+        def read_bv():
+            nonlocal p
+            units = read_vec(8, "Q")
+            sz, n1 = struct.unpack_from("<II", buf, p)
+            p += 8
+            read_vec(12)  # RankIndex (12B)
+            read_vec(4)   # select0
+            read_vec(4)   # select1
+            return BitVec(units, sz, n1)
+
+        self.louds = read_bv()
+        self.term = read_bv()
+        self.link = read_bv()
+        self.bases = read_vec(1)
+        fv_units = read_vec(8, "Q")
+        val_sz, mask, _ = struct.unpack_from("<IIQ", buf, p)
+        p += 16
+        self.fv_units, self.fv_vsz, self.fv_mask = fv_units, val_sz, mask
+        self.tail_buf = read_vec(1)
+        self.tail_end = read_bv()
+        self.next_trie = None
+        if self.link.num_1s != 0 and len(self.tail_buf) == 0:
+            self.next_trie = MarisaLevel(buf, p, has_header=False)
+            p = self.next_trie._end
+        read_vec(12)  # Cache (12B)
+        self.num_l1, self.cfg = struct.unpack_from("<II", buf, p)
+        p += 8
+        self._end = p
+
+    def get_extra(self, link_idx: int) -> int:
+        bp = link_idx * self.fv_vsz
+        w, s = bp >> 6, bp & 63
+        v = self.fv_units[w] >> s
+        if s + self.fv_vsz > 64:
+            v |= self.fv_units[w + 1] << (64 - s)
+        return v & self.fv_mask
+
+    def restore_from_node(self, node_id: int, out_bytes: bytearray, reverse_here: bool = True):
+        while node_id != 0:
+            if self.link.bit(node_id):
+                lid = self.bases[node_id] | (self.get_extra(self.link.rank1(node_id)) << 8)
+                if self.next_trie is not None:
+                    sub = bytearray()
+                    self.next_trie.restore_from_node(lid, sub, reverse_here=False)
+                    out_bytes.extend(reversed(sub) if reverse_here else sub)
+                else:
+                    q, sub = lid, bytearray()
+                    tlen = len(self.tail_buf)
+                    while q < tlen:
+                        sub.append(self.tail_buf[q])
+                        if self.tail_end.bit(q):
+                            break
+                        q += 1
+                    out_bytes.extend(reversed(sub) if reverse_here else sub)
+            else:
+                out_bytes.append(self.bases[node_id])
+            pos = self.louds.select1(node_id)
+            node_id = (pos - node_id) - 1
+
+    def key(self, key_id: int) -> bytes:
+        nid = self.term.select1(key_id)
+        rev = bytearray()
+        self.restore_from_node(nid, rev, reverse_here=True)
+        return bytes(reversed(rev))
+
+    def _match_node(self, node_id: int, qbytes: bytes, qpos: int) -> tuple[bool, int]:
+        if self.link.bit(node_id):
+            lid = self.bases[node_id] | (self.get_extra(self.link.rank1(node_id)) << 8)
+            if self.next_trie is not None:
+                cur = lid
+                while cur != 0:
+                    ok, qpos = self.next_trie._match_node(cur, qbytes, qpos)
+                    if not ok:
+                        return False, qpos
+                    pos = self.next_trie.louds.select1(cur)
+                    cur = (pos - cur) - 1
+                return True, qpos
+            q, tlen = lid, len(self.tail_buf)
+            while q < tlen:
+                if qpos >= len(qbytes) or qbytes[qpos] != self.tail_buf[q]:
+                    return False, qpos
+                qpos += 1
+                if self.tail_end.bit(q):
+                    break
+                q += 1
+            return True, qpos
+        if qpos >= len(qbytes) or qbytes[qpos] != self.bases[node_id]:
+            return False, qpos
+        return True, qpos + 1
+
+    def lookup(self, qbytes: bytes) -> int:
+        nid, qp = 0, 0
+        qlen = len(qbytes)
+        while qp < qlen:
+            cpos = self.louds.select0(nid) + 1
+            found = False
+            while cpos < self.louds.size and self.louds.bit(cpos):
+                cid = cpos - nid - 1
+                if not self.link.bit(cid):
+                    if self.bases[cid] == qbytes[qp]:
+                        nid, qp, found = cid, qp + 1, True
+                        break
+                else:
+                    ok, nqp = self._match_node(cid, qbytes, qp)
+                    if ok:
+                        nid, qp, found = cid, nqp, True
+                        break
+                cpos += 1
+            if not found:
+                return -1
+        return self.term.rank1(nid) if self.term.bit(nid) else -1
+
+
+def _fb_slots(buf: memoryview, tbl: int):
+    voff = tbl - struct.unpack_from("<i", buf, tbl)[0]
+    vsz, _ = struct.unpack_from("<HH", buf, voff)
+    return struct.unpack_from(f"<{(vsz - 4) // 2}H", buf, voff + 4)
+
+
+def _fb_uoff(buf: memoryview, tbl: int, slot: int) -> int | None:
+    if slot == 0:
+        return None
+    pos = tbl + slot
+    return pos + struct.unpack_from("<I", buf, pos)[0]
+
+
+def _fb_vec(buf: memoryview, vec_off: int) -> memoryview:
+    n = struct.unpack_from("<I", buf, vec_off)[0]
+    return buf[vec_off + 4:vec_off + 4 + n]
+
+
+def _decode_ef_offsets_high_bv(ef_bytes: memoryview) -> tuple[int, int, int, BitVec]:
+    p = 0
+    _ver, p = _read_varint(ef_bytes, p)
+    _mode, p = _read_varint(ef_bytes, p)
+    size, p = _read_varint(ef_bytes, p)
+    univ, p = _read_varint(ef_bytes, p)
+    low_bits, p = _read_varint(ef_bytes, p)
+    if low_bits != 0:
+        raise ValueError(f"Expected low_bits=0 in ListOffsets, got {low_bits}")
+    n_bits = size + univ + 1
+    n_bytes = (n_bits + 7) // 8
+    hb = bytes(ef_bytes[p:p + n_bytes])
+    pad = (-len(hb)) & 7
+    if pad:
+        hb += b"\x00" * pad
+    units = struct.unpack_from(f"<{len(hb) // 8}Q", hb, 0)
+    return size, univ, low_bits, BitVec(units, n_bits, size)
+
+
+class HamlexLexicon:
+    def __init__(self, path: Path):
+        self.raw = path.read_bytes()
+        mv = memoryview(self.raw)
+        root = struct.unpack_from("<I", mv, 0)[0]
+        r_slots = _fb_slots(mv, root)
+
+        # field 2: EntryListMap (Words trie, entries_data, ListOffsets)
+        f2_tbl = _fb_uoff(mv, root, r_slots[2])
+        f2_slots = _fb_slots(mv, f2_tbl)
+        self.words_trie = MarisaLevel(mv, _fb_uoff(mv, f2_tbl, f2_slots[0]) + 4)
+        self.entries_data = _fb_vec(mv, _fb_uoff(mv, f2_tbl, f2_slots[1]))
+        ef_raw = _fb_vec(mv, _fb_uoff(mv, f2_tbl, f2_slots[2]))
+        self.ef_size, _, _, self.ef_bv = _decode_ef_offsets_high_bv(ef_raw)
+
+        # field 3: PronunciationListDecoder (Prons trie, syms58, ShrunkArray)
+        f3_tbl = _fb_uoff(mv, root, r_slots[3])
+        f3_slots = _fb_slots(mv, f3_tbl)
+        self.prons_trie = MarisaLevel(mv, _fb_uoff(mv, f3_tbl, f3_slots[0]) + 4)
+        sym_tbl = _fb_uoff(mv, f3_tbl, f3_slots[1])
+        sym_slots = _fb_slots(mv, sym_tbl)
+        sym_offs_off = _fb_uoff(mv, sym_tbl, sym_slots[0])
+        n_sym_offs = struct.unpack_from("<I", mv, sym_offs_off)[0]
+        sym_offs = struct.unpack_from(f"<{n_sym_offs}H", mv, sym_offs_off + 4)
+        sym_str = bytes(_fb_vec(mv, _fb_uoff(mv, sym_tbl, sym_slots[1])))
+        self.syms = [sym_str[sym_offs[i]:sym_offs[i + 1]].decode("utf-8") for i in range(len(sym_offs) - 1)]
+        assert len(self.syms) == 58
+
+        sa_tbl = _fb_uoff(mv, f3_tbl, f3_slots[2])
+        sa_slots = _fb_slots(mv, sa_tbl)
+        sa_hdr = struct.unpack_from("<QQ", mv, sa_tbl + sa_slots[0])
+        self.sa_width = sa_hdr[0] & 0x7F
+        self.sa_mask = (1 << self.sa_width) - 1
+        self.sa_data = bytes(_fb_vec(mv, _fb_uoff(mv, sa_tbl, sa_slots[1])))
+
+        # field 5: WordLabels trie
+        self.labels_trie = MarisaLevel(mv, _fb_uoff(mv, root, r_slots[5]) + 4)
+
+    def _shrunk_get(self, idx: int) -> int:
+        bp = idx * self.sa_width
+        bo = bp >> 3
+        val = int.from_bytes(self.sa_data[bo:bo + 4], "little")
+        return (val >> (bp & 7)) & self.sa_mask
+
+    def _entry_slice(self, idx: int) -> bytes:
+        if idx + 1 >= self.ef_size:
+            return b""
+        s = self.ef_bv.select1(idx) - idx
+        e = self.ef_bv.select1(idx + 1) - (idx + 1)
+        return bytes(self.entries_data[s:e])
+
+    def _decode_entry_meta(self, idx: int, seen=None) -> dict:
+        if seen is None:
+            seen = set()
+        if idx in seen:
+            return {}
+        seen.add(idx)
+        sl = self._entry_slice(idx)
+        if not sl:
+            return {}
+        pos = 0
+        first, pos = _read_varint(sl, pos)
+        if pos == len(sl):
+            return self._decode_entry_meta(first, seen)
+        meta = {}
+        # Decode first sub-entry mask
+        mask = first
+        if mask & 1:
+            r0, pos = _read_varint(sl, pos)
+            r1, pos = _read_varint(sl, pos)
+            meta["ref"] = (r0, r1)
+        if mask & 4:
+            # FindUint32ArrayWithSentinelBitSizeAndEnd
+            cnt = 1
+            while pos < len(sl):
+                b0 = sl[pos]
+                while pos < len(sl) and (sl[pos] & 0x80):
+                    pos += 1
+                pos += 1
+                if b0 & 1:
+                    break
+                cnt += 1
+            meta["has_labels"] = cnt
+        if mask & 8 and pos < len(sl):
+            meta["syntax"] = sl[pos]
+            pos += 1
+        return meta
+
+    def _parse_pron_bytes(self, raw_p: bytes) -> list[list[tuple[list[str], int]]]:
+        """Returns list of pronunciation lists; each list contains variants -> [(phones, stress), ...]."""
+        lists_out = []
+        for lst_bytes in raw_p.split(b"\x00"):
+            variants_out = []
+            for var_bytes in lst_bytes.split(b"\x01"):
+                syls = []
+                for syl_bytes in var_bytes.split(b"\x03"):
+                    if not syl_bytes:
+                        continue
+                    phs = []
+                    stress = 100
+                    for x in syl_bytes:
+                        idx = x - 3
+                        if idx < 0 or idx >= len(self.syms):
+                            continue
+                        sym = self.syms[idx]
+                        if sym == ".":
+                            continue
+                        if sym.endswith('"'):
+                            stress = 101
+                            sym = sym[:-1]
+                        elif sym.endswith("%"):
+                            if stress != 101:
+                                stress = 102
+                            sym = sym[:-1]
+                        elif sym.endswith("-"):
+                            sym = sym[:-1]
+                        phs.append(sym)
+                    if phs:
+                        syls.append((phs, stress))
+                if syls:
+                    variants_out.append(syls)
+            if variants_out:
+                lists_out.append(variants_out)
+        return lists_out
+
+    def lookup(self, word: str):
+        wid = self.words_trie.lookup(word.encode("utf-8"))
+        if wid < 0 and word != word.lower():
+            wid = self.words_trie.lookup(word.lower().encode("utf-8"))
+        if wid < 0:
+            return None
+        meta = self._decode_entry_meta(wid)
+        pid = self._shrunk_get(wid)
+        if pid >= self.prons_trie.term.num_1s:
+            if "ref" in meta:
+                pid = self._shrunk_get(meta["ref"][0])
+            if pid >= self.prons_trie.term.num_1s:
+                return None
+        raw_p = self.prons_trie.key(pid)
+        lists = self._parse_pron_bytes(raw_p)
+        if not lists:
+            return None
+        return {"wid": wid, "lists": lists, "meta": meta}
+
+
+# ---------------------------------------------------------------------------
 # Pack & Weights Loader
 # ---------------------------------------------------------------------------
 class BurdockModel:
@@ -77,6 +442,8 @@ class BurdockModel:
         self.speakers = self._load_speakers()
         self.phonology = self._load_phonology()
         self.param_spec = self._load_params_pb()
+        hlex_path = pack_dir / "en_us.hlex.bin"
+        self.hlex = HamlexLexicon(hlex_path) if hlex_path.exists() else None
 
     def _load_constants(self):
         dt_map = {"FLOAT32": np.float32, "INT32": np.int32, "INT8": np.int8, "INT64": np.int64}
@@ -355,7 +722,7 @@ def run_burdock_graph(model: BurdockModel, feed: dict[int, np.ndarray],
 
 
 # ---------------------------------------------------------------------------
-# Phase 0 Linguistic Frontend & Feature Builder (AddSpecification Spec)
+# Linguistic Frontend: Hamlex (en_us.hlex.bin) + Fallbacks
 # ---------------------------------------------------------------------------
 MINI_DICT = {
     "sil": [["sil"]],
@@ -371,10 +738,6 @@ MINI_DICT = {
     "engine": [["E", "n"], ["dZ", "@", "n"]],
     "good": [["g", "U", "d"]],
     "morning": [["m", "O:", "r\\"], ["n", "@", "N"]],
-    "google": [["g", "u:"], ["g", "@", "l"]],
-    "voice": [["v", "OI", "s"]],
-    "zero": [["z", "i:"], ["r\\", "oU"]],
-    "phase": [["f", "eI", "z"]],
 }
 
 FUNC_WORDS = {
@@ -399,7 +762,31 @@ IPA_TO_XSAMPA = {
 }
 
 
-def text_to_word_syllables(text: str, xsampa: str | None = None):
+def _pronounce_token(m: BurdockModel, tok: str):
+    if m.hlex is not None:
+        res = m.hlex.lookup(tok)
+        if res is not None:
+            return res["lists"][0]  # list of variants: [variant0_syls, variant1_syls, ...]
+    if tok in MINI_DICT:
+        return [[(ph, 101 if idx == 0 else 100) for idx, ph in enumerate(MINI_DICT[tok])]]
+    if shutil.which("espeak-ng"):
+        res = subprocess.run(["espeak-ng", "-q", "--ipa", "-v", "en-us", tok],
+                             capture_output=True, text=True, timeout=5)
+        ipa = res.stdout.strip()
+        phones, i = [], 0
+        while i < len(ipa):
+            if ipa[i:i + 2] in IPA_TO_XSAMPA:
+                phones.append(IPA_TO_XSAMPA[ipa[i:i + 2]]); i += 2
+            elif ipa[i] in IPA_TO_XSAMPA:
+                phones.append(IPA_TO_XSAMPA[ipa[i]]); i += 1
+            else:
+                i += 1
+        if phones:
+            return [[(phones, 101)]]
+    return None
+
+
+def text_to_word_syllables(m: BurdockModel, text: str, xsampa: str | None = None):
     if xsampa:
         words = []
         for w in [x.strip() for x in xsampa.split("|") if x.strip()]:
@@ -414,32 +801,44 @@ def text_to_word_syllables(text: str, xsampa: str | None = None):
             words.append(("word", syls))
         return words
 
-    tokens = re.findall(r"[a-zA-Z']+", text.lower())
-    words = []
-    for tok in tokens:
-        if tok in MINI_DICT:
-            syls = [(ph, 101 if idx == 0 else 100) for idx, ph in enumerate(MINI_DICT[tok])]
-            words.append((tok, syls))
-        elif shutil.which("espeak-ng"):
-            res = subprocess.run(["espeak-ng", "-q", "--ipa", "-v", "en-us", tok],
-                                 capture_output=True, text=True, timeout=5)
-            ipa = res.stdout.strip()
-            phones, i = [], 0
-            while i < len(ipa):
-                if ipa[i:i + 2] in IPA_TO_XSAMPA:
-                    phones.append(IPA_TO_XSAMPA[ipa[i:i + 2]]); i += 2
-                elif ipa[i] in IPA_TO_XSAMPA:
-                    phones.append(IPA_TO_XSAMPA[ipa[i]]); i += 1
-                else:
-                    i += 1
-            if not phones:
-                phones = ["t", "E", "s", "t"]
-            words.append((tok, [(phones, 101)]))
+    raw_tokens = re.findall(r"[a-zA-Z0-9]+(?:[-'][a-zA-Z0-9]+)*", text.lower())
+    # Expand hyphenated words if whole token is absent from Hamlex
+    tokens = []
+    for tok in raw_tokens:
+        if "-" in tok and (m.hlex is None or m.hlex.lookup(tok) is None):
+            tokens.extend(p for p in tok.split("-") if p)
         else:
+            tokens.append(tok)
+
+    raw_words = []
+    for tok in tokens:
+        vars_list = _pronounce_token(m, tok)
+        if vars_list is None and tok.endswith("'s") and len(tok) > 2:
+            base = _pronounce_token(m, tok[:-2])
+            if base is not None:
+                b0 = [list(s) for s in base[0]]
+                last_ph = b0[-1][0][-1]
+                sfx = "s" if last_ph in ("p", "t", "k", "f", "T") else "z"
+                b0[-1] = (b0[-1][0] + [sfx], b0[-1][1])
+                vars_list = [b0]
+        if vars_list is None:
             raise ValueError(
-                f"Word {tok!r} not in Phase-0 mini dictionary and 'espeak-ng' not found.\n"
-                f"Pass --xsampa \"...\" or use words from: {sorted(MINI_DICT.keys())}"
+                f"Word {tok!r} not in en_us.hlex.bin or MINI_DICT and 'espeak-ng' not found.\n"
+                f"Pass --xsampa \"...\" for OOV tokens."
             )
+        raw_words.append((tok, vars_list))
+
+    # Select connected-speech variant ("a" reduced, "the" prevocalic vs preconsonantal)
+    words = []
+    for idx, (tok, vars_list) in enumerate(raw_words):
+        chosen = vars_list[0]
+        if tok == "a" and len(vars_list) > 1:
+            chosen = vars_list[1]
+        elif tok == "the" and len(vars_list) > 1:
+            nxt_ph = raw_words[idx + 1][1][0][0][0][0] if idx + 1 < len(raw_words) else ""
+            nxt_is_vowel = bool(m.phonology.get(nxt_ph, {}).get(10, 0))
+            chosen = vars_list[0] if nxt_is_vowel else vars_list[1]
+        words.append((tok, chosen))
     return words
 
 
@@ -486,7 +885,7 @@ def build_feature_feeds(m: BurdockModel, words_syls, speaker: str = "hol",
 
     assert len(speakers) == 29 and len(ph_32) == 41 and len(vowels) == 16
 
-    # 1. Sentence [1, 1, 147]: Field 2 (gender[2], speaker[29], intent[115]) + Field 1 (n_sent)
+    # 1. Sentence [1, 1, 147]
     sent_x = np.zeros((1, 1, 147), dtype=np.float32)
     spk_gender = "male" if speaker in ("jmp", "tme", "iod", "iof", "iol", "iom", "tpd") else "female"
     if spk_gender in genders:
@@ -495,7 +894,7 @@ def build_feature_feeds(m: BurdockModel, words_syls, speaker: str = "hol",
         sent_x[0, 0, 2 + speakers.index(speaker)] = 1.0
     sent_x[0, 0, 146] = float(_sigmoid(1.0))
 
-    # 2. Word [W, 1, 105]: col 0 (13:247), 1..39 (13:86), 40..78 (13:96), 79..93 (13:112), 94..104 (sigmoid scalars)
+    # 2. Word [W, 1, 105]
     word_x = np.zeros((W, 1, 105), dtype=np.float32)
     w_sil_id = puncts.index("WORD_IS_SIL")
     w_none_id = puncts.index("none")
@@ -531,7 +930,7 @@ def build_feature_feeds(m: BurdockModel, words_syls, speaker: str = "hol",
             scalars = [c_before, 0, w_idx, c_after, 0, w_rem, n_syl, n_syl_nxt, n_syl_prv, next_c, prev_c]
         word_x[wi, 0, 94:105] = _sigmoid(np.array(scalars, dtype=np.float32))
 
-    # 3. Syllable [S, 1, 68]: 0..8 (13:95 stress), 9..56 (13:106 vowel), 57..67 (sigmoid scalars)
+    # 3. Syllable [S, 1, 68]
     syl_x = np.zeros((S, 1, 68), dtype=np.float32)
     syl_is_stressed = [flat_syls[s][1] == 101 for s in range(S)]
     non_sil_s = max(1, S - 2)
@@ -562,7 +961,7 @@ def build_feature_feeds(m: BurdockModel, words_syls, speaker: str = "hol",
             rest = [st_before, s_idx, pos_w, st_after, s_rem, n_sw - 1 - pos_w, nxt_st, prv_st]
         syl_x[si, 0, 60:68] = _sigmoid(np.array(rest, dtype=np.float32))
 
-    # 4. Phoneme [P, 1, 223]: Field 1 (9=0) [0..17] -> Field 2 [18..218] -> Field 1 (9=1) [219..222]
+    # 4. Phoneme [P, 1, 223]
     ph_x = np.zeros((P, 1, 223), dtype=np.float32)
     word_ph_spans = {}
     for pi, (_, si, wi, _, _) in enumerate(flat_phones):
@@ -629,14 +1028,13 @@ def build_feature_feeds(m: BurdockModel, words_syls, speaker: str = "hol",
 # Frame Spectral Inspector
 # ---------------------------------------------------------------------------
 def inspect_predicted_frames(frames: np.ndarray, phone_names: list[str], phone_frames: np.ndarray,
-                           sr: int = 24000, alpha: float = 0.46, file=sys.stdout):
+                           sr: int = 24000, file=sys.stdout):
     n_fft = 1024
     half = n_fft // 2 + 1
     freqs_hz = np.linspace(0.0, sr * 0.5, half)
     w_tilde = math.pi * np.log1p(freqs_hz / 700.0) / math.log1p((sr * 0.5) / 700.0)
     m_idx = np.arange(40, dtype=np.float64)[None, :]
     basis = np.exp(-1j * w_tilde[:, None] * m_idx)
-    freqs_hz = np.linspace(0.0, sr * 0.5, half)
 
     ph_per_frame = np.repeat(phone_names, phone_frames.astype(int))
     print("\n=== Frame-by-Frame Acoustic Inspection (every 4th frame) ===", file=file)
@@ -657,14 +1055,13 @@ def inspect_predicted_frames(frames: np.ndarray, phone_names: list[str], phone_f
 
 
 # ---------------------------------------------------------------------------
-# Vocaine-Aligned Harmonic + Aperiodic MCEP Vocoder (24 kHz, alpha=0.46)
+# Vocaine-Aligned Harmonic + Aperiodic MCEP Vocoder (24 kHz, Mel Warp)
 # ---------------------------------------------------------------------------
 def vocode_mcep_bap(frames: np.ndarray, sr: int = 24000, hop_sec: float = 0.005,
-                    alpha: float = 0.46, output_gain: float = 1.0,
-                    trim_start_sec: float = 0.015, pf_beta: float = 0.221581,
-                    max_voiced_hz: float = 7000.0, bap_scale: float = 1.0,
-                    vuv_thresh: float = 0.0, mute_silences: bool = True,
-                    normalize: bool = True) -> np.ndarray:
+                    output_gain: float = 1.0, trim_start_sec: float = 0.015,
+                    pf_beta: float = 0.221581, max_voiced_hz: float = 7000.0,
+                    bap_scale: float = 1.0, vuv_thresh: float = 0.0,
+                    mute_silences: bool = True, normalize: bool = True) -> np.ndarray:
     trim_frames = int(round(trim_start_sec / hop_sec))
     if frames.shape[0] > trim_frames + 2:
         frames = frames[trim_frames:]
@@ -682,9 +1079,7 @@ def vocode_mcep_bap(frames: np.ndarray, sr: int = 24000, hop_sec: float = 0.005,
     freqs_hz = np.linspace(0.0, sr * 0.5, half)
     w_tilde = math.pi * np.log1p(freqs_hz / 700.0) / math.log1p((sr * 0.5) / 700.0)
     cos_m = np.cos(w_tilde[:, None] * np.arange(40, dtype=np.float64)[None, :])
-    freqs_hz = np.linspace(0.0, sr * 0.5, half)
 
-    # 7-band centers for 24 kHz (ConstructBandApEnvelope linear scale)
     band_centers_hz = np.array([250.0, 850.0, 1700.0, 2850.0, 4350.0, 6350.0, 9500.0])
 
     voiced = vuv > vuv_thresh
@@ -710,7 +1105,6 @@ def vocode_mcep_bap(frames: np.ndarray, sr: int = 24000, hop_sec: float = 0.005,
         eq = math.sqrt(np.sum(amp_pre**2) / (np.sum(amp_pf**2) + 1e-12))
         mag = amp_pf * eq
 
-        # Mute near-silence frames matching AudioManipulationParams.mute_silences
         if mute_silences and not voiced[t] and c[0] < 3.6:
             mag *= 0.05
 
@@ -719,12 +1113,10 @@ def vocode_mcep_bap(frames: np.ndarray, sr: int = 24000, hop_sec: float = 0.005,
         if not voiced[t]:
             ap_spec[:] = 1.0
 
-        # Aperiodic component (filtered noise)
         xn = noise_buf[s0:s0 + seg_len] * win
         Xn = np.fft.rfft(xn, n=n_fft)
         y_noise = np.fft.irfft(mag * ap_spec * Xn, n=n_fft)[:seg_len] * win
 
-        # Harmonic sinusoidal component (ProcessVoiced: harmonic amplitudes + ±pi*ap phase jitter)
         y_harm = np.zeros(seg_len, dtype=np.float64)
         if voiced[t]:
             f0 = f0_arr[t]
@@ -735,7 +1127,6 @@ def vocode_mcep_bap(frames: np.ndarray, sr: int = 24000, hop_sec: float = 0.005,
                 amp_k = np.interp(f_k, freqs_hz, mag)
                 ap_k = np.interp(f_k, freqs_hz, ap_spec)
                 hp_k = np.sqrt(np.maximum(0.0, 1.0 - ap_k**2))
-                # Normalize energy relative to hop/f0
                 scale = math.sqrt(2.0 * f0 / sr)
                 jitter = rng.uniform(-math.pi, math.pi, size=n_h) * ap_k * 0.5
                 ph_k = harm_phases[1:n_h + 1] + jitter
@@ -789,7 +1180,7 @@ def main():
     log = sys.stderr if args.stdout else sys.stdout
 
     model = BurdockModel(args.pack_dir, args.burdock_dir)
-    words_syls = text_to_word_syllables(args.text, xsampa=args.xsampa)
+    words_syls = text_to_word_syllables(model, args.text, xsampa=args.xsampa)
     phone_names, feed = build_feature_feeds(model, words_syls, speaker=args.speaker, dur_scale=args.dur_scale)
     outs = run_burdock_graph(model, feed, coarse_mode=args.coarse_mode,
                              coarse_radius=args.coarse_radius, lstm_order=args.lstm_order)
@@ -806,7 +1197,7 @@ def main():
 
     gain = model.speakers.get(args.speaker, 1.0)
     wav = vocode_mcep_bap(
-        frames, sr=24000, hop_sec=0.005, alpha=0.46, output_gain=gain,
+        frames, sr=24000, hop_sec=0.005, output_gain=gain,
         pf_beta=args.pf_beta, bap_scale=args.bap_scale, vuv_thresh=args.vuv_thresh,
         mute_silences=not args.no_mute_silences,
     )

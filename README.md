@@ -1,6 +1,6 @@
 # Phase 0 Pure-Python/NumPy Burdock TTS (`gtts.py`)
 
-A zero-TensorFlow reference implementation of Google's embedded `en-us-x-multi` (`en_us_x_embedded_valerian_vocoded`) TTS acoustic pipeline and `Vocaine`-aligned MCEP/BAP DSP vocoder.
+A zero-TensorFlow reference implementation of Google's embedded `en-us-x-multi` (`en_us_x_embedded_valerian_vocoded`) TTS acoustic pipeline, native `en_us.hlex.bin` (`Hamlex`) lexicon decoder, and `Vocaine`-aligned MCEP/BAP DSP vocoder.
 
 For full model internals, tensor specs, and reverse-engineering status, see [`architecture.md`](architecture.md).
 
@@ -8,13 +8,13 @@ For full model internals, tensor specs, and reverse-engineering status, see [`ar
 
 - Python 3.10+
 - `numpy`
-- Optional: `espeak-ng` (for words outside `MINI_DICT`; otherwise pass `--xsampa`)
+- Optional: `espeak-ng` (fallback only for OOV tokens absent from `en_us.hlex.bin`; otherwise pass `--xsampa`)
 - Extracted `en-us-x-multi/` voice pack and `out_burdock/` (`graph.json`, `weights.bin`)
 
 ## Quick Usage
 
 ```bash
-# Write 24 kHz mono WAV
+# Write 24 kHz mono WAV (uses native en_us.hlex.bin lexicon automatically)
 ./gtts.py en-us-x-multi out_burdock \
   --text "good morning this is a test of the speech engine" \
   --speaker hol \
@@ -23,7 +23,8 @@ For full model internals, tensor specs, and reverse-engineering status, see [`ar
 
 # Stream raw FLOAT_LE 24 kHz mono PCM to ALSA
 ./gtts.py en-us-x-multi out_burdock \
-  --text "hello world" \
+  --text "the quick brown fox jumps over a lazy dog while reading several technical documents" \
+  --speaker tpd \
   --stdout | aplay -r24000 -fFLOAT_LE -c1
 
 # Direct X-SAMPA input (words separated by '|', syllables by '.', "'" = primary stress)
@@ -36,9 +37,9 @@ For full model internals, tensor specs, and reverse-engineering status, see [`ar
 
 | Flag | Default | Description |
 |---|---|---|
-| `pack_dir` | *(positional)* | Path to `en-us-x-multi/` (`backend_pipeline.textproto`, `en_us_phonology.pb`, `burdock_model.params.pb`) |
+| `pack_dir` | *(positional)* | Path to `en-us-x-multi/` (`en_us.hlex.bin`, `backend_pipeline.textproto`, `en_us_phonology.pb`, `burdock_model.params.pb`) |
 | `burdock_dir` | *(positional)* | Path to exported `out_burdock/` (`graph.json`, `weights.bin`) |
-| `--text` | `"hello world"` | Input English text (uses built-in `MINI_DICT` or `espeak-ng` fallback) |
+| `--text` | `"hello world"` | Input English text (resolved via built-in `en_us.hlex.bin` Hamlex decoder; `MINI_DICT`/`espeak-ng` fallback for OOV) |
 | `--xsampa` | `None` | Bypass text frontend with explicit Google X-SAMPA syllables |
 | `--speaker` | `"hol"` | Speaker ID (`hol`, `jmp`, `sfg`, `tfe`, `tme`, `iob`..`iop`, `tpc`..`tpf`) |
 | `--dur-scale` | `1.0` | Speaking rate multiplier (`<1.0` faster, `>1.0` slower) |
@@ -50,5 +51,5 @@ For full model internals, tensor specs, and reverse-engineering status, see [`ar
 | `--vuv-thresh` | `0.0` | Voicing (`VUV`) decision threshold |
 | `--no-mute-silences` | `False` | Disable attenuation of unvoiced low-energy silence frames |
 | `--inspect-frames` | `False` | Print per-frame `c0..c2`, `bap`, `f0_Hz`, `vuv`, and F1/F2 peaks |
-| `--stdout` | `False` | Output raw `FLOAT_LE` 24 kHz mono PCM to stdout instead of WAV |
+| `--stdout` | `False` | Output raw `FLOAT_LE` 24kHz mono PCM to stdout instead of WAV |
 | `--out` | `phase0_out.wav` | Output WAV path |
