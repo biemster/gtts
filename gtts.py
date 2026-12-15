@@ -1735,7 +1735,9 @@ class BurdockModel:
         self.sg = self.graph["subgraphs"][0]
         self.tensors_meta = self.sg["tensors"]
         self.consts = {}
+        self.consts_i8 = {}
         self._load_constants()
+        self.punct_norm_map = self._load_punct_pb()
         self.speakers = self._load_speakers()
         self.phonology_spec = PhonologySpec(pack_dir / "en_us_phonology.pb")
         self.phonology = self.phonology_spec.phonemes
@@ -1760,11 +1762,35 @@ class BurdockModel:
                 sz = t["weights_bin_size"]
                 arr = np.frombuffer(self.wbytes[off:off + sz], dtype=dt_map[t["dtype"]]).reshape(t["shape"]).copy()
                 if t["dtype"] == "INT8" and t["quantization"]:
-                    arr = arr.astype(np.float32) * np.float32(t["quantization"]["scales"][0])
+                    qscale = np.float32(t["quantization"]["scales"][0])
+                    if arr.ndim == 2:
+                        self.consts_i8[t["index"]] = (
+                            arr.copy(),
+                            qscale,
+                            arr.astype(np.int32).sum(axis=1),
+                        )
+                    arr = arr.astype(np.float32) * qscale
                 self.consts[t["index"]] = arr
             elif t.get("is_variable"):
                 shp = t["shape"] if t["shape"] else [1]
                 self.consts[t["index"]] = np.zeros(shp, dtype=dt_map.get(t["dtype"], np.float32))
+
+    def _load_punct_pb(self) -> dict[str, str]:
+        pp = self.pack_dir / "punctuation.pb"
+        if not pp.exists():
+            return {}
+        cmap = {}
+        for fn, wt, val in parse_pb(pp.read_bytes()):
+            if fn == 1 and wt == 2:
+                k, v = None, ""
+                for sf, swt, sv in parse_pb(val):
+                    if sf == 1 and swt == 2:
+                        k = bytes(sv).decode("utf-8", errors="replace")
+                    elif sf == 2 and swt == 2:
+                        v = bytes(sv).decode("utf-8", errors="replace")
+                if k:
+                    cmap[k] = v
+        return cmap
 
     def _load_speakers(self):
         bpt = self.pack_dir / "backend_pipeline.textproto"
@@ -1905,8 +1931,67 @@ def op_modify_and_round_durations(pred_sec, dur_override, dur_scale, frame_shift
     )
 
 
-def op_fused_seq_lstm(x, w_i, bias, w_r, proj_w=None, gate_order="ifoc"):
-    """Exact match to FUSED_SEQ_LSTM::Eval @0x93a570 (q0=i, q1=f, q2=o, q3=g)."""
+def _c_round_scalar(x: float) -> int:
+    return int(math.floor(x + 0.5)) if x >= 0.0 else int(math.ceil(x - 0.5))
+
+
+def _c_round_arr(arr: np.ndarray) -> np.ndarray:
+    return np.where(arr >= 0.0, np.floor(arr + 0.5), np.ceil(arr - 0.5))
+
+
+def asymmetric_quantize_floats(x_2d: np.ndarray):
+    """Exact match to tflite::tensor_utils::PortableAsymmetricQuantizeFloats (@0xffb970)."""
+    B, K = x_2d.shape
+    xq = np.zeros((B, K), dtype=np.int8)
+    scales = np.empty(B, dtype=np.float32)
+    zps = np.zeros(B, dtype=np.int32)
+    for b in range(B):
+        row = x_2d[b]
+        rmin = float(min(0.0, float(row.min())))
+        rmax = float(max(0.0, float(row.max())))
+        if rmin == rmax:
+            scales[b] = np.float32(1.0)
+            zps[b] = 0
+            continue
+        qscale = (rmax - rmin) / 255.0
+        inv_s = np.float32(1.0 / qscale)
+        zp_min = -128.0 - rmin / qscale
+        zp_max = 127.0 - rmax / qscale
+        err_min = abs(-128.0) + abs(rmin / qscale)
+        err_max = abs(127.0) + abs(rmax / qscale)
+        zp_d = zp_min if err_min < err_max else zp_max
+        zp = -128 if zp_d <= -128.0 else (127 if zp_d >= 127.0 else _c_round_scalar(zp_d))
+        scales[b] = np.float32(qscale)
+        zps[b] = zp
+        q = _c_round_arr(row.astype(np.float32) * inv_s + np.float32(zp))
+        xq[b] = np.clip(q, -128.0, 127.0).astype(np.int8)
+    return xq, scales, zps
+
+
+def hybrid_matmul(x: np.ndarray, w_f32: np.ndarray, w_i8_info, bias=None,
+                  use_hybrid: bool = True) -> np.ndarray:
+    orig_prefix = x.shape[:-1]
+    K = x.shape[-1]
+    x_2d = x.reshape(-1, K)
+    if use_hybrid and w_i8_info is not None:
+        w_i8, w_scale, row_sums = w_i8_info
+        xq, x_scales, zps = asymmetric_quantize_floats(x_2d)
+        acc = xq.astype(np.int32) @ w_i8.T.astype(np.int32)
+        acc -= zps[:, None] * row_sums[None, :]
+        eff_scales = (x_scales * np.float32(w_scale))[:, None]
+        out = acc.astype(np.float32) * eff_scales
+        if bias is not None:
+            out = out + bias.reshape(1, -1)
+    else:
+        out = x_2d @ w_f32.T
+        if bias is not None:
+            out = out + bias.reshape(1, -1)
+    return out.reshape(*orig_prefix, w_f32.shape[0]).astype(np.float32)
+
+
+def op_fused_seq_lstm(x, w_i, bias, w_r, proj_w=None, gate_order="ifoc",
+                      w_i_i8=None, w_r_i8=None, proj_i8=None, use_hybrid: bool = True):
+    """Exact match to FUSED_SEQ_LSTM::Eval (@0x93b570) + HybridFullyConnected (@0x93d560)."""
     T = x.shape[0]
     C = bias.size // 4
     P = proj_w.shape[0] if proj_w is not None else w_r.shape[1]
@@ -1914,13 +1999,11 @@ def op_fused_seq_lstm(x, w_i, bias, w_r, proj_w=None, gate_order="ifoc"):
     c = np.zeros((1, C), dtype=np.float32)
     out = np.empty((T, 1, P), dtype=np.float32)
 
-    w_i_T = w_i.T
-    w_r_T = w_r.T
-    proj_T = proj_w.T if proj_w is not None else None
-    x_proj = x.reshape(T, x.shape[2]) @ w_i_T + bias
+    x_proj = hybrid_matmul(x.reshape(T, x.shape[2]), w_i, w_i_i8, bias=bias, use_hybrid=use_hybrid)
 
     for t in range(T):
-        gates = x_proj[t:t + 1] + h @ w_r_T
+        r_proj = hybrid_matmul(h, w_r, w_r_i8, bias=None, use_hybrid=use_hybrid)
+        gates = x_proj[t:t + 1] + r_proj
         q0, q1, q2, q3 = gates[:, :C], gates[:, C:2*C], gates[:, 2*C:3*C], gates[:, 3*C:]
         if gate_order == "ifoc":
             i, f, o, g = _sigmoid(q0), _sigmoid(q1), _sigmoid(q2), np.tanh(q3)
@@ -1932,33 +2015,36 @@ def op_fused_seq_lstm(x, w_i, bias, w_r, proj_w=None, gate_order="ifoc"):
             raise ValueError(gate_order)
         c = f * c + i * g
         m = o * np.tanh(c)
-        h = m @ proj_T if proj_T is not None else m
+        h = hybrid_matmul(m, proj_w, proj_i8, bias=None, use_hybrid=use_hybrid) if proj_w is not None else m
         out[t] = h
     return out
 
 
-def op_sequence_rnn(x, w_i, w_r, bias, h_init=None, act_id=0):
+def op_sequence_rnn(x, w_i, w_r, bias, h_init=None, act_id=0,
+                    w_i_i8=None, w_r_i8=None, use_hybrid: bool = True):
     T = x.shape[0]
     H = bias.size
     h = np.array(h_init, dtype=np.float32).reshape(1, H) if h_init is not None else np.zeros((1, H), dtype=np.float32)
     out = np.empty((T, 1, H), dtype=np.float32)
-    w_r_T = w_r.T
-    x_proj = x.reshape(T, x.shape[2]) @ w_i.T + bias
+    x_proj = hybrid_matmul(x.reshape(T, x.shape[2]), w_i, w_i_i8, bias=bias, use_hybrid=use_hybrid)
     for t in range(T):
-        h = _apply_act(x_proj[t:t + 1] + h @ w_r_T, act_id)
+        r_proj = hybrid_matmul(h, w_r, w_r_i8, bias=None, use_hybrid=use_hybrid)
+        h = _apply_act(x_proj[t:t + 1] + r_proj, act_id)
         out[t] = h
     return out
 
 
 def run_burdock_graph(model: BurdockModel, feed: dict[int, np.ndarray],
                       coarse_mode="cosine", coarse_radius=2.0, lstm_order="ifoc",
+                      use_hybrid: bool = True,
                       return_tids=(90, 94, 95, 190)) -> dict[int, np.ndarray]:
     env = {k: v for k, v in model.consts.items()}
     env.update(feed)
 
     for op in model.sg["operators"]:
         name = op["op"]
-        ins = [env.get(i) if i >= 0 else None for i in op["inputs"]]
+        in_tids = op["inputs"]
+        ins = [env.get(i) if i >= 0 else None for i in in_tids]
         outs_idx = op["outputs"]
         opts = op["builtin_options"]
 
@@ -1970,8 +2056,9 @@ def run_burdock_graph(model: BurdockModel, feed: dict[int, np.ndarray],
             env[outs_idx[0]] = _apply_act(ins[0] * ins[1], opts.get("FusedActivationFunction", 0))
         elif name == "FULLY_CONNECTED":
             x, w, b = ins[0], ins[1], ins[2]
-            b_flat = b.reshape(-1) if b is not None else 0.0
-            env[outs_idx[0]] = _apply_act(x @ w.T + b_flat, opts.get("FusedActivationFunction", 0))
+            w_i8 = model.consts_i8.get(in_tids[1]) if opts.get("AsymmetricQuantizeInputs") else None
+            y = hybrid_matmul(x, w, w_i8, bias=b, use_hybrid=use_hybrid)
+            env[outs_idx[0]] = _apply_act(y, opts.get("FusedActivationFunction", 0))
         elif name == "GATHER":
             params, indices = ins[0], np.asarray(ins[1], dtype=np.int64)
             env[outs_idx[0]] = np.take(params, indices, axis=opts.get("Axis", 0))
@@ -1998,11 +2085,23 @@ def run_burdock_graph(model: BurdockModel, feed: dict[int, np.ndarray],
             pad_len = int(np.asarray(ins[2]).ravel()[0])
             env[outs_idx[0]] = op_coarse_coding(ins[0], code_len, pad_len, mode=coarse_mode, radius=coarse_radius)
         elif name == "CUSTOM:FUSED_SEQ_LSTM":
-            env[outs_idx[0]] = op_fused_seq_lstm(ins[0], ins[1], ins[2], ins[3], ins[4], gate_order=lstm_order)
+            w_i_i8 = model.consts_i8.get(in_tids[1])
+            w_r_i8 = model.consts_i8.get(in_tids[3])
+            proj_i8 = model.consts_i8.get(in_tids[4]) if len(in_tids) > 4 and in_tids[4] >= 0 else None
+            env[outs_idx[0]] = op_fused_seq_lstm(
+                ins[0], ins[1], ins[2], ins[3], ins[4], gate_order=lstm_order,
+                w_i_i8=w_i_i8, w_r_i8=w_r_i8, proj_i8=proj_i8, use_hybrid=use_hybrid,
+            )
         elif name == "UNIDIRECTIONAL_SEQUENCE_RNN":
             h_init = ins[4] if len(ins) > 4 else None
-            env[outs_idx[0]] = op_sequence_rnn(ins[0], ins[1], ins[2], ins[3], h_init=h_init,
-                                               act_id=opts.get("FusedActivationFunction", 0))
+            aq = bool(opts.get("AsymmetricQuantizeInputs"))
+            w_i_i8 = model.consts_i8.get(in_tids[1]) if aq else None
+            w_r_i8 = model.consts_i8.get(in_tids[2]) if aq else None
+            env[outs_idx[0]] = op_sequence_rnn(
+                ins[0], ins[1], ins[2], ins[3], h_init=h_init,
+                act_id=opts.get("FusedActivationFunction", 0),
+                w_i_i8=w_i_i8, w_r_i8=w_r_i8, use_hybrid=use_hybrid,
+            )
         elif name == "CUSTOM:MODIFY_AND_ROUND_DURATIONS":
             o0, o1, o2, o3 = op_modify_and_round_durations(ins[0], ins[1], ins[2], ins[3], ins[4])
             env[outs_idx[0]], env[outs_idx[1]], env[outs_idx[2]], env[outs_idx[3]] = o0, o1, o2, o3
@@ -2035,14 +2134,47 @@ MINI_DICT = {
     "morning": [["m", "O:", "r\\"], ["n", "@", "N"]],
 }
 
-FUNC_WORDS = {
-    "a": "FUNCTION", "an": "FUNCTION", "the": "FUNCTION",
-    "of": "FUNCTION", "in": "FUNCTION", "on": "FUNCTION", "to": "FUNCTION",
-    "for": "FUNCTION", "with": "FUNCTION", "at": "FUNCTION", "by": "FUNCTION",
-    "from": "FUNCTION", "is": "FUNCTION", "are": "FUNCTION", "was": "FUNCTION",
-    "were": "FUNCTION", "be": "FUNCTION", "and": "FUNCTION", "or": "FUNCTION",
-    "but": "FUNCTION", "this": "FUNCTION_NR", "that": "FUNCTION_NR",
-    "these": "FUNCTION_NR", "those": "FUNCTION_NR",
+SYNTAX_NAMES = (
+    "UNSPECIFIED", "FUNCTION", "CONTENT", "NAME", "PLACE", "FOREIGN",
+    "FIRST_NAME", "LAST_NAME", "FUNCTION_NR", "FUNCTION_AR",
+    "FOREIGN_FUNCTION_AR", "SILENCE", "SPELLING_EXCEPTION", "LSEQ_EXCEPTION",
+    "LETTER", "FOREIGN_LETTER", "NON_PHONOTACTIC",
+)
+
+
+def is_content_syntax(syn: int) -> bool:
+    """Exact match to speech::tts::IsContent(unsigned int) (@0x1356a60)."""
+    return syn >= 16 or bool((0x30FD >> syn) & 1)
+
+
+def word_type_from_syntax(syn: int) -> str:
+    """Exact match to WordTypeImpl(unsigned int) (@0x65fb60)."""
+    if is_content_syntax(syn):
+        return "CONTENT"
+    return SYNTAX_NAMES[syn] if 0 <= syn < len(SYNTAX_NAMES) else "UNSPECIFIED"
+
+
+def punctuation_name(tok: str) -> str:
+    """Exact match to PunctuationName (@0x663740)."""
+    if not tok:
+        return "OTHER"
+    if tok in ("...", "…"):
+        return "ELLIPSIS"
+    if tok in ("--", "---", "—"):
+        return "EM_DASH"
+    if tok == "PUNCT":
+        return "PUNCT"
+    return {
+        ".": "PERIOD", ",": "COMMA", '"': "DOUBLEQUOTE", "'": "SINGLEQUOTE",
+        "!": "EXCLAIMATIONMARK", ":": "COLON", ";": "SEMICOLON", "?": "QUESTIONMARK",
+    }.get(tok, "OTHER")
+
+
+FUNC_WORD_SYNTAX = {
+    "a": 1, "an": 1, "the": 1, "of": 1, "in": 1, "on": 1, "to": 1,
+    "for": 1, "with": 1, "at": 1, "by": 1, "from": 1, "is": 1, "are": 1,
+    "was": 1, "were": 1, "be": 1, "and": 1, "or": 1, "but": 1,
+    "this": 8, "that": 8, "these": 8, "those": 8,
 }
 
 IPA_TO_XSAMPA = {
@@ -2122,29 +2254,35 @@ def text_to_word_syllables(m: BurdockModel, text: str, xsampa: str | None = None
                 elif s.startswith(","):
                     stress, s = 102, s[1:].strip()
                 syls.append((s.split(), stress))
-            words.append(("word", syls))
+            words.append(("word", syls, {"syntax": 0}))
         return words
 
-    raw_matches = re.findall(r"[a-zA-Z0-9]+(?:[-'][a-zA-Z0-9]+)*", text)
-    raw_tokens, lower_tokens = [], []
-    for rtok in raw_matches:
-        ltok = rtok.lower()
-        if "-" in ltok and (m.hlex is None or m.hlex.lookup(ltok) is None):
-            for rp, lp in zip(rtok.split("-"), ltok.split("-")):
-                if lp:
+    # Apply punctuation.pb character normalization
+    for k, v in m.punct_norm_map.items():
+        text = text.replace(k, v)
+
+    pieces = re.findall(r"[a-zA-Z0-9]+(?:[-'][a-zA-Z0-9]+)*|\.\.\.|---|--|[.,!?;:\"'\u2014\u2026]", text)
+    raw_tokens, lower_tokens, trailing_puncts = [], [], []
+    for pc in pieces:
+        if re.match(r"^[a-zA-Z0-9]", pc):
+            ltok = pc.lower()
+            if "-" in ltok and (m.hlex is None or m.hlex.lookup(ltok) is None):
+                parts = [(rp, lp) for rp, lp in zip(pc.split("-"), ltok.split("-")) if lp]
+                for pi, (rp, lp) in enumerate(parts):
                     raw_tokens.append(rp)
                     lower_tokens.append(lp)
-        else:
-            raw_tokens.append(rtok)
-            lower_tokens.append(ltok)
+                    trailing_puncts.append(None)
+            else:
+                raw_tokens.append(pc)
+                lower_tokens.append(ltok)
+                trailing_puncts.append(None)
+        elif trailing_puncts:
+            trailing_puncts[-1] = pc
 
     # Pass 1: Homograph disambiguation (HCM0) + Lexicon / OOV G2P
     resolved = []
     for idx, (rtok, tok) in enumerate(zip(raw_tokens, lower_tokens)):
-        canon_id = None
-        if m.hcm is not None:
-            canon_id = m.hcm.resolve(idx, raw_tokens, lower_tokens)
-
+        canon_id = m.hcm.resolve(idx, raw_tokens, lower_tokens) if m.hcm is not None else None
         vars_list, meta, src = _pronounce_token(m, tok, canonical_id=canon_id, use_g2p=use_g2p)
         if not vars_list and tok.endswith("'s") and len(tok) > 2:
             base_vars, meta, src = _pronounce_token(m, tok[:-2], use_g2p=use_g2p)
@@ -2159,7 +2297,7 @@ def text_to_word_syllables(m: BurdockModel, text: str, xsampa: str | None = None
         resolved.append((tok, vars_list, canon_id, meta, src))
 
     # Pass 2: Variant selection (VSM0 + variant_overrides + fallback rules)
-    words = [(tok, vars_list[0]) for tok, vars_list, _, _, _ in resolved]
+    bare_words = [(tok, vars_list[0]) for tok, vars_list, _, _, _ in resolved]
     for idx, (tok, vars_list, canon_id, meta, src) in enumerate(resolved):
         chosen_idx = 0
         if len(vars_list) > 1:
@@ -2167,7 +2305,7 @@ def text_to_word_syllables(m: BurdockModel, text: str, xsampa: str | None = None
             if m.vsm is not None:
                 lbls = meta.get("labels", [])
                 wid_hint = canon_id or (f"{tok}_{lbls[0]}" if lbls else tok)
-                tmp_words = [("sil", [(["sil"], 100)])] + words + [("sil", [(["sil"], 100)])]
+                tmp_words = [("sil", [(["sil"], 100)])] + bare_words + [("sil", [(["sil"], 100)])]
                 v_idx = m.vsm.select(wid_hint, idx + 1, tmp_words, m.phonology)
             if v_idx is not None and 0 <= v_idx < len(vars_list):
                 chosen_idx = v_idx
@@ -2177,25 +2315,52 @@ def text_to_word_syllables(m: BurdockModel, text: str, xsampa: str | None = None
                 nxt_ph = resolved[idx + 1][1][0][0][0][0] if idx + 1 < len(resolved) else ""
                 nxt_is_vowel = bool(m.phonology.get(nxt_ph, {}).get(10, 0))
                 chosen_idx = 0 if nxt_is_vowel else 1
-            words[idx] = (tok, vars_list[chosen_idx])
+            bare_words[idx] = (tok, vars_list[chosen_idx])
 
         if debug_log is not None:
             vinfo = f" var={chosen_idx}/{len(vars_list)}" if len(vars_list) > 1 else ""
-            print(f"  [frontend] {raw_tokens[idx]!r:16s} src={src:18s}{vinfo} -> {words[idx][1]}", file=debug_log)
+            syn_id = meta.get("syntax", FUNC_WORD_SYNTAX.get(tok, 0))
+            print(f"  [frontend] {raw_tokens[idx]!r:16s} src={src:18s}{vinfo} syn={word_type_from_syntax(syn_id)} -> {bare_words[idx][1]}", file=debug_log)
 
-    return words
+    # Assemble word sequence with interior pause silences on comma/colon/semicolon/em-dash
+    out_words = []
+    for idx, (tok, syls) in enumerate(bare_words):
+        meta = dict(resolved[idx][3])
+        if "syntax" not in meta:
+            meta["syntax"] = FUNC_WORD_SYNTAX.get(tok, 0)
+        tp = trailing_puncts[idx]
+        if idx == len(bare_words) - 1 and tp is not None:
+            meta["end_punct"] = punctuation_name(tp)
+        out_words.append((tok, syls, meta))
+        if idx < len(bare_words) - 1 and tp is not None:
+            pname = punctuation_name(tp)
+            if pname in ("COMMA", "SEMICOLON", "COLON", "EM_DASH", "PERIOD", "QUESTIONMARK", "EXCLAIMATIONMARK", "ELLIPSIS"):
+                out_words.append(("sil", [(["sil"], 100)], {"syntax": 11, "punct": pname}))
+    return out_words
 
 
 def build_feature_feeds(m: BurdockModel, words_syls, speaker: str = "hol",
                         dur_scale: float = 1.0, end_sil_sec: float = 0.35):
-    all_words = [("sil", [(["sil"], 100)])] + words_syls + [("sil", [(["sil"], 100)])]
+    norm_words = []
+    for item in words_syls:
+        if len(item) == 3:
+            norm_words.append(item)
+        else:
+            norm_words.append((item[0], item[1], {"syntax": FUNC_WORD_SYNTAX.get(item[0], 0)}))
+
+    end_punct = norm_words[-1][2].get("end_punct", "OTHER") if norm_words else "OTHER"
+    all_words = (
+        [("sil", [(["sil"], 100)], {"syntax": 11, "punct": "OTHER"})]
+        + norm_words
+        + [("sil", [(["sil"], 100)], {"syntax": 11, "punct": end_punct})]
+    )
 
     syl_starts, syl_ends = [], []
     ph_starts, ph_ends = [], []
     flat_syls = []
     flat_phones = []
 
-    for wi, (wtext, syls) in enumerate(all_words):
+    for wi, (wtext, syls, _wmeta) in enumerate(all_words):
         syl_starts.append(len(flat_syls))
         for si, (phs, stress) in enumerate(syls):
             ph_starts.append(len(flat_phones))
@@ -2238,40 +2403,80 @@ def build_feature_feeds(m: BurdockModel, words_syls, speaker: str = "hol",
         sent_x[0, 0, 2 + speakers.index(speaker)] = 1.0
     sent_x[0, 0, 146] = float(_sigmoid(1.0))
 
-    # 2. Word [W, 1, 105]
+    # 2. Word [W, 1, 105] (exact WordFeature semantics from 0x65e660)
     word_x = np.zeros((W, 1, 105), dtype=np.float32)
     w_sil_id = puncts.index("WORD_IS_SIL")
     w_none_id = puncts.index("none")
     w_other_id = puncts.index("OTHER")
-    non_sil_w = max(1, W - 2)
-    is_func = [wtext in FUNC_WORDS for wtext, _ in all_words]
+    is_sil_w = [wtext == "sil" for wtext, _, _ in all_words]
+    w_syntaxes = [wmeta.get("syntax", 0) for _, _, wmeta in all_words]
+    w_types = [word_type_from_syntax(syn) for syn in w_syntaxes]
+
+    def _prec_punct(wj: int) -> int:
+        if is_sil_w[wj]:
+            return w_sil_id
+        if wj - 1 >= 0 and is_sil_w[wj - 1]:
+            pn = all_words[wj - 1][2].get("punct", "OTHER")
+            return puncts.index(pn) if pn in puncts else w_other_id
+        return w_none_id
+
+    def _succ_punct(wj: int) -> int:
+        if is_sil_w[wj]:
+            return w_sil_id
+        if wj + 1 < W and is_sil_w[wj + 1]:
+            pn = all_words[wj + 1][2].get("punct", "OTHER")
+            return puncts.index(pn) if pn in puncts else w_other_id
+        return w_none_id
 
     for wi in range(W):
         for c, wj in enumerate((wi, wi + 1, wi + 2)):
             if 0 <= wj < W:
-                wj_sil = (wj == 0 or wj == W - 1)
-                p86 = w_sil_id if wj_sil else (w_other_id if wj == 1 else w_none_id)
-                p96 = w_sil_id if wj_sil else (w_other_id if wj == W - 2 else w_none_id)
-                word_x[wi, 0, 1 + c * 13 + p86] = 1.0
-                word_x[wi, 0, 40 + c * 13 + p96] = 1.0
-                pos_tag = FUNC_WORDS.get(all_words[wj][0])
-                if pos_tag in word_pos:
+                word_x[wi, 0, 1 + c * 13 + _prec_punct(wj)] = 1.0
+                word_x[wi, 0, 40 + c * 13 + _succ_punct(wj)] = 1.0
+                pos_tag = w_types[wj]
+                if not is_sil_w[wj] and pos_tag in word_pos:
                     word_x[wi, 0, 79 + c * 5 + word_pos.index(pos_tag)] = 1.0
 
-        is_sil = (wi == 0 or wi == W - 1)
-        if is_sil:
-            scalars = [0, 0, 0, 0, 0, 0, 1, 1 if wi == 0 else 0, 2 if wi == 0 else 0, 0, 0]
+        n_syl0 = len(all_words[wi][1])
+        n_syl1 = len(all_words[wi + 1][1]) if wi + 1 < W else 0
+        n_syl2 = len(all_words[wi + 2][1]) if wi + 2 < W else 0
+        if is_sil_w[wi]:
+            sil_before = sum(1 for k in range(1, wi) if is_sil_w[k])
+            sil_after = sum(1 for k in range(wi + 1, W - 1) if is_sil_w[k])
+            scalars = [0, sil_before, 0, 0, sil_after, 0, n_syl0, n_syl1, n_syl2, 0, 0]
         else:
-            w_idx = wi - 1
-            w_rem = non_sil_w - 1 - w_idx
-            c_before = sum(1 for j in range(1, wi) if not is_func[j])
-            c_after = sum(1 for j in range(wi + 1, W - 1) if not is_func[j])
-            next_c = next((j - wi for j in range(wi + 1, W - 1) if not is_func[j]), 0)
-            prev_c = next((wi - j for j in range(wi - 1, 0, -1) if not is_func[j]), 0)
-            n_syl = len(all_words[wi][1])
-            n_syl_nxt = len(all_words[wi + 1][1]) if wi + 1 < W - 1 else 0
-            n_syl_prv = len(all_words[wi - 1][1]) if wi - 1 > 0 else (2 if wi == 1 else 0)
-            scalars = [c_before, 0, w_idx, c_after, 0, w_rem, n_syl, n_syl_nxt, n_syl_prv, next_c, prev_c]
+            c_before = w_before = 0
+            for k in range(wi - 1, 0, -1):
+                if is_sil_w[k]:
+                    break
+                w_before += 1
+                if w_types[k] == "CONTENT":
+                    c_before += 1
+            c_after = w_after = 0
+            for k in range(wi + 1, W - 1):
+                if is_sil_w[k]:
+                    break
+                w_after += 1
+                if w_types[k] == "CONTENT":
+                    c_after += 1
+            sil_before = sum(1 for k in range(1, wi) if is_sil_w[k])
+            sil_after = sum(1 for k in range(wi + 1, W - 1) if is_sil_w[k])
+            next_c = 0
+            for k in range(wi + 1, W - 1):
+                if is_sil_w[k]:
+                    break
+                if w_types[k] == "CONTENT":
+                    next_c = k - wi
+                    break
+            prev_c = 0
+            for k in range(wi - 1, 0, -1):
+                if is_sil_w[k]:
+                    break
+                if w_types[k] == "CONTENT":
+                    prev_c = wi - k
+                    break
+            scalars = [c_before, sil_before, w_before, c_after, sil_after, w_after,
+                       n_syl0, n_syl1, n_syl2, next_c, prev_c]
         word_x[wi, 0, 94:105] = _sigmoid(np.array(scalars, dtype=np.float32))
 
     # 3. Syllable [S, 1, 68]
@@ -2298,10 +2503,10 @@ def build_feature_feeds(m: BurdockModel, words_syls, speaker: str = "hol",
         else:
             s_idx = si - 1
             s_rem = non_sil_s - 1 - s_idx
-            st_before = sum(1 for j in range(1, si) if syl_is_stressed[j])
-            st_after = sum(1 for j in range(si + 1, S - 1) if syl_is_stressed[j])
-            nxt_st = next((j - si for j in range(si + 1, S - 1) if syl_is_stressed[j]), 0)
-            prv_st = next((si - j for j in range(si - 1, 0, -1) if syl_is_stressed[j]), 0)
+            st_before = sum(1 for j in range(1, si) if syl_is_stressed[j] and flat_syls[j][0] != ["sil"])
+            st_after = sum(1 for j in range(si + 1, S - 1) if syl_is_stressed[j] and flat_syls[j][0] != ["sil"])
+            nxt_st = next((j - si for j in range(si + 1, S - 1) if syl_is_stressed[j] and flat_syls[j][0] != ["sil"]), 0)
+            prv_st = next((si - j for j in range(si - 1, 0, -1) if syl_is_stressed[j] and flat_syls[j][0] != ["sil"]), 0)
             rest = [st_before, s_idx, pos_w, st_after, s_rem, n_sw - 1 - pos_w, nxt_st, prv_st]
         syl_x[si, 0, 60:68] = _sigmoid(np.array(rest, dtype=np.float32))
 
@@ -2401,10 +2606,40 @@ def inspect_predicted_frames(frames: np.ndarray, phone_names: list[str], phone_f
 # ---------------------------------------------------------------------------
 # Vocaine-Aligned Harmonic + Aperiodic MCEP Vocoder (24 kHz, Mel Warp)
 # ---------------------------------------------------------------------------
+class AdaptiveDynamicRangeCompression:
+    """Exact port of speech::patts::AdaptiveDynamicRangeCompression (@0x695df0..0x696050)."""
+    def __init__(self, target_gain: float, sr: float = 24000.0):
+        knee_db = float(np.interp(target_gain, [1.0, 2.0, 3.0, 4.0, 5.0], [-8.0, -8.0, -8.5, -9.0, -10.0]))
+        self.thresh = math.log(32767.0) + (math.log(10.0) / 20.0) * knee_db
+        self.attack = math.exp(-1.0 / (0.001 * sr))
+        self.release = math.exp(-1.0 / (0.015 * sr))
+        self.slope = -6.0 / 7.0
+        self.env = 0.0
+        self.gain = 1.0
+
+    def process(self, buf: np.ndarray) -> np.ndarray:
+        out = np.empty_like(buf)
+        env, gain = self.env, self.gain
+        atk, rel, thr, slp = self.attack, self.release, self.thresh, self.slope
+        for idx, x in enumerate(buf):
+            ax = max(abs(float(x)), 0.032767)
+            over = max(math.log(ax) - thr, 0.0)
+            target = slp * over
+            coef = atk if env < target else rel
+            env_new = coef * env + (1.0 - coef) * target
+            gain *= math.exp(env_new - env)
+            env = env_new
+            y = float(x) * gain
+            out[idx] = -32767.0 if y < -32767.0 else (32767.0 if y > 32767.0 else y)
+        self.env, self.gain = env, gain
+        return out
+
+
 def vocode_mcep_bap(frames: np.ndarray, sr: int = 24000, hop_sec: float = 0.005,
                     output_gain: float = 1.0, trim_start_sec: float = 0.015,
                     pf_beta: float = 0.221581, max_voiced_hz: float = 7000.0,
                     bap_scale: float = 1.0, vuv_thresh: float = 0.0,
+                    unvoiced_db: float = -6.0, use_drc: bool = True,
                     mute_silences: bool = True, normalize: bool = True) -> np.ndarray:
     trim_frames = int(round(trim_start_sec / hop_sec))
     if frames.shape[0] > trim_frames + 2:
@@ -2428,6 +2663,7 @@ def vocode_mcep_bap(frames: np.ndarray, sr: int = 24000, hop_sec: float = 0.005,
 
     voiced = vuv > vuv_thresh
     f0_arr = np.where(voiced, np.clip(np.exp(log_f0), 55.0, 480.0), 0.0)
+    unvoiced_mult = 10.0 ** (unvoiced_db / 20.0)
 
     seg_len = 2 * hop
     win = 0.5 * (1.0 - np.cos(2.0 * math.pi * np.arange(seg_len) / seg_len))
@@ -2449,6 +2685,8 @@ def vocode_mcep_bap(frames: np.ndarray, sr: int = 24000, hop_sec: float = 0.005,
         eq = math.sqrt(np.sum(amp_pre**2) / (np.sum(amp_pf**2) + 1e-12))
         mag = amp_pf * eq
 
+        if not voiced[t]:
+            mag *= unvoiced_mult
         if mute_silences and not voiced[t] and c[0] < 3.6:
             mag *= 0.05
 
@@ -2485,6 +2723,8 @@ def vocode_mcep_bap(frames: np.ndarray, sr: int = 24000, hop_sec: float = 0.005,
         y_out[s0:s0 + seg_len] += y_harm + y_noise
 
     y = y_out[:F * hop] * output_gain
+    if use_drc:
+        y = AdaptiveDynamicRangeCompression(output_gain, float(sr)).process(y)
     if normalize and np.max(np.abs(y)) > 0:
         y = y / np.max(np.abs(y)) * 0.85
     else:
@@ -2515,6 +2755,9 @@ def main():
     ap.add_argument("--pf-beta", type=float, default=0.221581)
     ap.add_argument("--bap-scale", type=float, default=1.0)
     ap.add_argument("--vuv-thresh", type=float, default=0.0)
+    ap.add_argument("--no-hybrid-quant", action="store_true", help="Disable Hybrid INT8 input quantization (use pure FP32)")
+    ap.add_argument("--no-drc", action="store_true", help="Disable AdaptiveDynamicRangeCompression")
+    ap.add_argument("--no-normalize", action="store_true", help="Disable peak normalization (output 16-bit Vocaine scale)")
     ap.add_argument("--no-mute-silences", action="store_true")
     ap.add_argument("--no-g2p", action="store_true", help="Disable native G2P FST for OOV words")
     ap.add_argument("--debug-frontend", action="store_true", help="Print homograph/variant/OOV frontend trace")
@@ -2532,7 +2775,8 @@ def main():
     )
     phone_names, feed = build_feature_feeds(model, words_syls, speaker=args.speaker, dur_scale=args.dur_scale)
     outs = run_burdock_graph(model, feed, coarse_mode=args.coarse_mode,
-                             coarse_radius=args.coarse_radius, lstm_order=args.lstm_order)
+                             coarse_radius=args.coarse_radius, lstm_order=args.lstm_order,
+                             use_hybrid=not args.no_hybrid_quant)
 
     durs = outs[94].ravel()
     phone_frames = outs[95].ravel()
@@ -2548,7 +2792,8 @@ def main():
     wav = vocode_mcep_bap(
         frames, sr=24000, hop_sec=0.005, output_gain=gain,
         pf_beta=args.pf_beta, bap_scale=args.bap_scale, vuv_thresh=args.vuv_thresh,
-        mute_silences=not args.no_mute_silences,
+        use_drc=not args.no_drc, mute_silences=not args.no_mute_silences,
+        normalize=not args.no_normalize,
     )
 
     if args.stdout:
