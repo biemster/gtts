@@ -75,13 +75,20 @@ All three MaxEnt models wrap a nested `ME00` (`MaxEntClassifierData`) FlatBuffer
   - Config (`default_lang="en"`, `use_context=1`, `use_focus_cap=1`, `use_focus_pos=1`): extracts 7 context unigrams/bigrams (`WL1`, `WL2`, `WL2_WL1`, `WR1`, `WR2`, `WR1_WR2`, `WL1_WR1`), `GetCapitalizationFromUTF8String` (`C:first`, `C:upper`, `C:mixed`), and `T` (focus POS), returning labels like `house_vrb`, `a_determiner`, `august_nam`.
 - **Variant Selection (`VSM0`, `variant_selection_model_en_us_embedded.bin` + `variant_overrides_en_us.pb`):**
   - Config (`use_syl_ctx=1`, `use_syntax=1`, `use_word_ctx=1`, `use_s_start=1`, `use_s_end=1`): extracts `SYLLABLE-L1`/`SYLLABLE-R1` (when `len(phones) >= 3`), `PHONEME-L1`/`PHONEME-R1`, `PHONEME-L1-VOWEL`/`PHONEME-R1-VOWEL` (`yes`/`no`), `S-START:yes`, `S-END:yes`, `SYNTAX-TAG`, `WORD-L1`/`WORD-R1`, outputting `en-US.0` vs `en-US.1` (alongside 48 deterministic rules in `variant_overrides_en_us.pb`).
+- **Sentence Boundary Splitting (`SBM0`, `sb_model.bin`):**
+  - Single `"model1"` (`['sentence', 'not-sentence']`, `6,492` hashed features, `window=40` chars, `bias = -5.2075`).
+  - Forces splits on double newlines (`\n\n`), generates candidates after terminal punctuation (`IsTerminal` `UCHAR_TERMINAL_PUNCTUATION` + ellipses `.`, `!`, `?`, `…`) + optional closers + whitespace, and scores `punctuation`, `punctuation_last`, `left_context`, `right_context`, `left_context_type` / `right_context_type` (`TokenType_Name`: `initialism`, `number`, `all_caps`, `titlecase`, `lowercase`, `mixedcase`, `nocase`) plus 3 cross-features `(left_type, right_type)`, `(left_type, punct, right_type)`, and `(left_ctx, punct, right_type)`.
 
 ---
 
 ## 4. OOV G2P, Syllabification & Stress (`SplitCompactor<Float16>`, `MaxOnsetSyllabifier`, `DefaultStresser`)
 
 - **`SplitCompactor<Float16>` (`g2p_m3_syls0_stress0_en-US.fst`, `694,160 B`; `affixes_en_us_android.far`, `36,782 B` `STList` of 18 FSTs):**
-  - Standard OpenFST header (`0x7eb2fdd6`, `13,674` states, `145,674` arcs, `flags=3`) + `56` grapheme `isymbols` + `41` phoneme `osymbols` (`<epsilon>` + 40 X-SAMPA speech phonemes, no syllable breaks or stress marks).
+  - `STList` `.far` framing (`0x7eb2f35c`, `ver=1`): entries `(int32 klen, key, FST)` followed by `[offset_0..N-1 (uint64), N (uint64)]` footer; FSTs with `flags=4` (`align16`) align `AlignInput(16)` relative to the **file offset** (`base_offset + p`), matching `std::istream::tellg()` inside `STListReader`.
+  - `g2p_m3_syls0_stress0_en-US.fst`: `13,674` states, `145,674` arcs, `flags=3`, `56` grapheme `isymbols` + `41` phoneme `osymbols` (`<epsilon>` + 40 X-SAMPA speech phonemes, no syllable breaks or stress marks).
+- **Morphological Suffix Affix Splitting (`AffixWordSplitterData` + `AffixComponentPronounce`):**
+  - `affixes_params_en_us.pb` defines 17 English suffix rules (`'s`, `s`, `es`, `ing`, `in'`, `ed`, `er`, `est`, `ly`, `'ll`, `'`) across 9 rule types (`UNVOICED_WORD`, `VOICED_WORD`, `WORD_IN_S`, `VOICED_NOUN`, `WORD_IN_SE`, `UNVOICED_VERB`, `VERB_IN_T`, `VOICED_VERB`, `ADJECTIVE`).
+  - `affixes_en_us_android.far` stores 9 `<TYPE>_SPELLING` / `<TYPE>_PRON` byte-level transducer pairs normalizing stem mutations (`i->y`, `ie->y`, consonant un-doubling `bb..rr`) and gating allomorphs (`-s/-z/-@.z`, `-t/-d/-@.d`) against `Hamlex`-formatted vowel-stressed base pronunciations.
   - `SplitCompactor::Read` (`0xad8d90`, magic `0x4796b2b78b0d308f`, version `1`):
     1. `EliasFanoArray` (`0x16d557f502ee3699`, `AlignInput(16)`): `state_arc_offsets` (`ver=3, flags=1, size=13675, universe=145674, low_bits=3`).
     2. `ComponentMajorArcStore` (`0x9e5b8df1c6648fb9`): `ShrunkDataAndReader` arrays for `ilabel`, optional `olabel`, optional `weight` (IEEE-754 `Binary16` -> `float32`), optional `nextstate`.
@@ -106,13 +113,18 @@ All three MaxEnt models wrap a nested `ME00` (`MaxEntClassifierData`) FlatBuffer
 
 | Tensor | Stream | Dim `D` | Verified Layout |
 |---|---|---:|---|
-| `[6]` | Sentence (`12:3`) | **147** | `0..1` gender, `2..30` speaker, `31..145` intent tags, `146` `sigmoid(n_sentences)` |
-| `[14]` | Word (`12:5`) | **105** | `0` flag (`13:247`), `1..39` pre-punct (`13:86`), `40..78` post-punct (`13:96`), `79..93` POS (`13:112`), `94..104` 11 `sigmoid` scalars |
-| `[27]` | Syllable (`12:4`) | **68** | `0..8` stress (`13:95`), `9..56` vowel (`13:106`), `57..67` 11 `sigmoid` scalars (`n_phones(t..t+2)`, stress/word pos) |
+| `[6]` | Sentence (`12:3`) | **147** | `0..1` gender, `2..30` speaker, `31..145` intent tags (`f13=125`), `146` `sigmoid(NUM_PHRASES_IN_SENTENCE)` (`f13=36`) |
+| `[14]` | Word (`12:5`) | **105** | `0` flag (`13:247`), `1..39` pre-punct (`13:86`), `40..78` post-punct (`13:96`), `79..93` `WordTypeImpl` (`13:112`), `94..104` 11 phrase-scoped `sigmoid` scalars (`f13=39,44,49,52,57,61,62×3,75,77`) |
+| `[27]` | Syllable (`12:4`) | **68** | `0..8` stress (`13:95`), `9..56` vowel (`13:106`), `57..67` 11 phrase-scoped `sigmoid` scalars (`n_phones(t..t+2)`, `f13=45,46,48,58,59,60,67,71`) |
 | `[61]` | Phoneme (`12:1`) | **223** | `0..17` flags (`lax, cons, round, schwa, voiced, vowel` × 3), `18..35` `ph_21`, `36..44` `ph_29`, `45..59` `ph_31`, `60..182` `ph_32`, `183..203` `ph_84`, `204..218` `ph_85`, `219..222` `sigmoid([pos_in_syl, pos_in_word, rem_in_syl, rem_in_word])` |
 | `[22]` | Style latent | **256** | Zeros in standard synthesis |
 | `[0..5]` | Hierarchy | `[1]`/`[W]`/`[S]` | `INT32` start/end index spans |
 | `[91],[92]` | Dur controls | `[P, 1, 1]` | `[91]` `-1.0` (no override) or `0.35s` on end `sil`; `[92]` `1.0` scale |
+
+- **Verified `LexiconProto.Entry.Syntax` (`0..16`) & `PunctuationName` (`0x663740`):**
+  - `IsContent(syntax)` (`0x1356a60`): `syntax >= 16 || ((0x30fd >> syntax) & 1)`; non-content values (`FUNCTION=1`, `FUNCTION_NR=8`, `FUNCTION_AR=9`, `FOREIGN_FUNCTION_AR=10`, `LETTER=14`) map directly to the 5-slot `word[79..93]` one-hot via `WordTypeImpl` (`0x65fb60`).
+  - `PunctuationName`: maps `:`/`COMMA`/`"`/`ELLIPSIS`/`EM_DASH`/`EXCLAIMATIONMARK`/`PERIOD`/`QUESTIONMARK`/`SEMICOLON`/`SINGLEQUOTE`/`WORD_IS_SIL`/`none`/`OTHER`; interior pauses insert `"sil"` words (counted by `NumPrecedingSilencesInSentence` / `NumSucceedingSilencesInSentence` excluding boundary silences) and phrase-scoped word/syllable counters break at `"sil"`.
+  - `punctuation.pb` (`294 B`): normalizes 14 zero-width/bidi formatters to empty and maps smart quotes, typographic hyphens/dashes, and fraction slash (`⁄`) before tokenization.
 
 ---
 
@@ -126,7 +138,7 @@ All 84 ops and 191 tensors are straight-line (no control flow), with 37 symmetri
 - **`FUSED_SEQ_LSTM` (`0x93a160..0x93be60`):**
   - Gate order is **`ifoc`** (`q0=i (sig), q1=f (sig), q2=o (sig), q3=g (tanh)`).
   - Ops #37, #76, #77 apply `proj_w [P, C]` after `o * tanh(c)`.
-  - Vendor uses `HybridFullyConnected` (dynamic INT8 input quantization); `FLOAT32` matmul matches to `rmse = 0.0024` (`logF0`) and `0.0236` (`[190]`).
+  - **Dynamic `HybridFullyConnected` (`0x93d560`):** All 10 `FUSED_SEQ_LSTM` (`w_i`, `w_r`, `proj_w`), 8 `FULLY_CONNECTED`, and 3 `UNIDIRECTIONAL_SEQUENCE_RNN` ops dynamically quantize each activation row via `PortableAsymmetricQuantizeFloats` (`0xffb970`, range `[min(0, x_min), max(0, x_max)] / 255.0`, error-minimized `zero_point` in `[-128, 127]`) and execute `INT8 × INT8 -> INT32` matmul with `-input_zp * row_sums` via `MatrixBatchVectorMultiplyAccumulate` (`0xffc1a0`).
 - **`MODIFY_AND_ROUND_DURATIONS` (`0x9429d0`):**
   - Residual-accumulating `roundf(max(res + eff, dt) / dt)` (`dt = 0.005s`), returning `[94]` phone sec, `[95]` phone frames (`INT32`), `[96]` syl sec, `[97]` syl frames (`INT32`).
 - **`UNIDIRECTIONAL_SEQUENCE_RNN` (ops #54, #57, #78):** Linear (`FusedActivationFunction = 0`) AR smoothers.
@@ -144,21 +156,19 @@ Disassembly of `Vocaine` (`0x6953b0`, `0x692280`, `0x692540`, `0x692790`, `0x68b
   - `log_H_pre = c[0] + c[1]*cos(w_tilde) + sum_{k=2}^{39} c[k]*cos(k*w_tilde)`
   - `log_H_pf  = c[0] + c[1]*cos(w_tilde) + (1 + 0.221581) * sum_{k=2}^{39} c[k]*cos(k*w_tilde)`
   - Scaled by RMS energy ratio `sqrt(sum exp(pre)^2 / sum exp(pf)^2)`.
-- **Harmonic + Aperiodic Synthesis (`ProcessVoiced` + `DspEngine::SynthesizePeriod`):**
-  - Voiced harmonics sampled at `k * f0` up to `maximum_voiced_frequency = 7000 Hz`, mixed with `±pi * ap` phase dispersion and noise above `7000 Hz` / on unvoiced frames.
-  - Phase 0 matches `hol.wav` within `~1.3–2.8 dB` across `0–3500 Hz` (`[20.4, 16.3, 4.5, -5.3]` vs `[21.7, 19.1, 4.7, -4.0] dB`).
+- **Unvoiced Attenuation (`SpectralSampler` @ `0x69211f`) & `AdaptiveDynamicRangeCompression` (`0x695e50`, `0x695f90`):**
+  - `engine_config_en_us_x_embedded_valerian_vocoded.pb` sets `maximum_voiced_frequency = 7000 Hz`, `postfilter = 0.221581`, unvoiced spectral gain `f5 = -6 dB` (`10^(-6/20) = 0.5011872` applied when `f0 == 0`), and `drc_type = 2` (`ADAPTIVE`).
+  - `AdaptiveDynamicRangeCompression` interpolates speaker `output_gain` over `kTargetGain=[1..5]` $\rightarrow$ `kKneeThreshold=[-8, -8, -8.5, -9, -10] dBFS` (16-bit scale `32767`), applies 7:1 log-domain compression (`slope = -6/7`, 1 ms attack, 15 ms release), and clamps output to `[-32767, +32767]`.
 
 ---
 
 ## 8. Vendor Components Not Yet Reversed (Next Targets)
 
-1. **Remaining Text Frontend (`en_us_x_embedded_valerian_vocoded.pipeline.pb`):**
-   - **Rule-Based Homograph Matchers & Runtime Sentence Splitter:** `sb_model.bin` (`SBM0`) runtime sentence splitting, `disambiguation_rules_en_us.pb` (`317,058 B`, `4,158` sorted 64-bit rule hashes) + `AmbiguityClassifier` non-ML matchers (`REPatternMatcher`, `POSCategoryMatcher`, etc.), `affixes_en_us_android.far` affix stripping.
-   - **Text Normalization / Verbalization / POS:** `regexp_rewrite_embedded.pb`, `punctuation.pb`, `lettuce_model.fb` (`1,935,664 B`), `lettuce_classify_embedded_us_generated_android.far` (`2,923,593 B`), `verbalize_embedded_android.far` (`2,342,559 B`), `roman_numeral_android.far`, `en_morphology` (`2,753,822 B` SAFT), `en_us_pronounce.far`, `universal_carrier_pigeon_model.tflite` (optional multilingual loanwords).
-2. **Minor Phase-1/2 Parity Items:**
-   - `HybridFullyConnected` dynamic per-tensor INT8 input quantization (currently `FLOAT32` matmul; causes `±1` frame differences on ~4 phonemes).
-   - `DspEngine::SynthesizeMatched_Ref` high-band noise floor (`-6 dB`) & `DynamicRangeCompression`.
-   - Exact `word` scalars `word[94, 97, 98]` (currently approximated via content-word counts) and full `Syntax` -> POS mapping for `word` tensor & `HCM0`/`VSM0` `T`/`SYNTAX-TAG` features.
-3. **Phase 1 & Phase 2 Ports:**
-   - Reference C11 port validated bit-for-bit against `gtts.py` / `libchrometts.so`.
-   - Zero-dependency static C11 engine (`musl` / `zig cc`) with NEON/AVX2 SIMD for `amd64` and `aarch64`.
+1. **Stage C — POS Tagging & Rule-Based Homograph Disambiguation:**
+   - `en_morphology` (`2,753,822 B` SAFT `Memory image`) POS/morphosyntactic tagger (`AnalyzeMorphologySaftPortable`) -> supplies POS tags (`T` / `SYNTAX-TAG`) for `HCM0`, `VSM0`, and non-lexicon words.
+   - `disambiguation_rules_en_us.pb` (`317,058 B`) + `mapping_grammar_en.far` (`863 B`) + `AmbiguityClassifier` non-ML rule matchers (`TextREPatternMatcher`, `POSCategoryMatcher`, `POSTagMatcher`, etc.).
+2. **Stage D — Text Normalization & Verbalizer (Numbers, Dates, Abbreviations, Symbols):**
+   - `regexp_rewrite_embedded.pb` (`5,040 B` full rule execution; unit/month/basic regex rules).
+   - `lettuce_model.fb` (`1,935,664 B`), `lettuce_classify_embedded_us_generated_android.far` (`2,923,593 B`, uses `grm_split_compact_ilabel_lookahead` + `SplitCompactor`), `verbalize_embedded_android.far` (`2,342,559 B`), `roman_numeral_android.far` (`5,112 B`), `en_us_pronounce.far` (`5,040 B`). *(Note: `universal_carrier_pigeon_model.tflite` is only for foreign/loanword transliteration.)*
+3. **Unified Phase 1+2 Port (Next Session):**
+   - Zero-dependency static C11 engine (`musl` / `zig cc`) with NEON/AVX2 SIMD for `amd64` and `aarch64`, validated directly against `gtts.py`.

@@ -1,10 +1,12 @@
 # Phase 0 Pure-Python/NumPy Burdock TTS (`gtts.py`)
 
 A zero-TensorFlow reference implementation of Google's embedded `en-us-x-multi` (`en_us_x_embedded_valerian_vocoded`) TTS engine, featuring:
-- Native `en_us.hlex.bin` (`Hamlex`) lexicon decoder (`653,376` entries)
+- Native `SBM0` (`sb_model.bin`) MaxEnt multi-sentence splitter & `punctuation.pb` Unicode normalization (plus exact `PunctuationName` pause phrasing)
+- Native `en_us.hlex.bin` (`Hamlex`) lexicon decoder (`653,376` entries with `LexiconProto.Entry.Syntax` POS tags)
 - Native `HCM0` MaxEnt homograph disambiguation (`445` homographs) & `VSM0` pronunciation variant selection (`141` words + `variant_overrides_en_us.pb`)
-- Native OOV G2P via `g2p_m3_syls0_stress0_en-US.fst` (`SplitCompactor<Float16>`) + `MaxOnsetSyllabifier` + `DefaultStresser` (`en_us_phonology.pb`)
-- Exact 84-op NumPy execution of `burdock_valerian_model.tflite` and `Vocaine`-aligned 24 kHz MCEP/BAP DSP vocoder
+- Native morphological suffix splitting (`affixes_en_us_android.far` + `affixes_params_en_us.pb`) & OOV G2P (`g2p_m3_syls0_stress0_en-US.fst` + `MaxOnsetSyllabifier` + `DefaultStresser`)
+- Exact 84-op NumPy execution of `burdock_valerian_model.tflite` with `HybridFullyConnected` dynamic INT8 input quantization
+- `Vocaine`-aligned 24 kHz MCEP/BAP DSP vocoder with `-6 dB` unvoiced spectral scaling and `AdaptiveDynamicRangeCompression`
 
 For full model internals, binary schemas, and reverse-engineering status, see [`architecture.md`](architecture.md).
 
@@ -25,9 +27,9 @@ For full model internals, binary schemas, and reverse-engineering status, see [`
   --inspect-frames \
   --out output.wav
 
-# Homographs, variants, and OOV words with frontend trace
+# Multi-sentence, punctuation, homographs, affixes, and OOV words with frontend trace
 ./gtts.py en-us-x-multi out_burdock \
-  --text "they will house the guests in the house while testing hyperquantization" \
+  --text "Dr. Smith will house the guests! Wait: did he unhappily test hyperquantization?" \
   --debug-frontend \
   --out homograph_oov.wav
 
@@ -59,7 +61,12 @@ For full model internals, binary schemas, and reverse-engineering status, see [`
 | `--pf-beta` | `0.221581` | MCEP postfilter boost factor on `c[2..39]` (`engine_config` `field 5.11`) |
 | `--bap-scale` | `1.0` | Multiplier for the 7 linear band aperiodicities |
 | `--vuv-thresh` | `0.0` | Voicing (`VUV`) decision threshold |
+| `--no-hybrid-quant` | `False` | Disable `HybridFullyConnected` dynamic INT8 quantization (use FP32 matmul) |
+| `--no-drc` | `False` | Disable `AdaptiveDynamicRangeCompression` (7:1 log-domain limiter) |
+| `--no-normalize` | `False` | Disable peak normalization (scale by 16-bit Vocaine `32768.0`) |
 | `--no-mute-silences` | `False` | Disable attenuation of unvoiced low-energy silence frames |
+| `--no-sb-split` | `False` | Disable `SBM0` (`sb_model.bin`) multi-sentence splitting |
+| `--no-affix` | `False` | Disable `affixes_en_us_android.far` suffix rules before G2P fallback |
 | `--no-g2p` | `False` | Disable native `g2p_m3_syls0_stress0_en-US.fst` for OOV words |
 | `--debug-frontend` | `False` | Print homograph (`HCM0`), variant (`VSM0`), and OOV (`g2p_fst`) resolutions |
 | `--inspect-frames` | `False` | Print per-frame `c0..c2`, `bap`, `f0_Hz`, `vuv`, and F1/F2 peaks |

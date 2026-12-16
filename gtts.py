@@ -1201,8 +1201,9 @@ class BitmapIndex:
 
 class SplitCompactorFst:
     """Lazy reader for Google split_compactor_standard_flt16_weight_comp_tropical FSTs."""
-    def __init__(self, buf: bytes):
+    def __init__(self, buf: bytes | memoryview, base_offset: int = 0):
         self.mv = memoryview(buf)
+        self.base_offset = base_offset
         p = 0
         magic, = struct.unpack_from("<I", self.mv, p); p += 4
         if magic != 0x7EB2FDD6:
@@ -1246,7 +1247,8 @@ class SplitCompactorFst:
 
         def align(a: int = 16):
             nonlocal p
-            p = (p + a - 1) & ~(a - 1)
+            gp = self.base_offset + p
+            p = ((gp + a - 1) & ~(a - 1)) - self.base_offset
 
         def read_ef() -> EliasFanoDecoder:
             nonlocal p
@@ -1264,9 +1266,7 @@ class SplitCompactorFst:
             nonlocal p
             peek, = struct.unpack_from("<I", self.mv, p)
             if peek == 0x7EAF929D:
-                p += 4
-                sver, = struct.unpack_from("<I", self.mv, p); p += 4
-                assert sver == 1
+                p += 8  # magic (4B) + version (4B)
                 dbytes, = struct.unpack_from("<Q", self.mv, p); p += 8
                 hdr = struct.unpack_from("<QQ", self.mv, p); p += 16
                 align(16)
@@ -1277,31 +1277,27 @@ class SplitCompactorFst:
                 if use_align:
                     align(16)
                 hdr = struct.unpack_from("<QQ", self.mv, p); p += 16
-                if use_align:
-                    align(16)
+                align(16)
             reader = ShrunkArrayReader(self.mv[p:p + dbytes], hdr)
             p += dbytes
             return reader
 
-        # SplitCompactor::Read (@0xad8d90)
         sc_magic, = struct.unpack_from("<Q", self.mv, p); p += 8
         assert sc_magic == 0x4796B2B78B0D308F
         assert self.mv[p] == 1; p += 1
         self.state_offsets = read_ef()
 
-        # ComponentMajorArcStore::Read (@0xad9120)
         arc_magic, = struct.unpack_from("<Q", self.mv, p); p += 8
         assert arc_magic == 0x9E5B8DF1C6648FB9
         assert self.mv[p] == 1; p += 1
-        self.ilabel_sr = read_shrunk(False)
+        self.ilabel_sr = read_shrunk(align16)
         has_ol = bool(self.mv[p]); p += 1
-        self.olabel_sr = read_shrunk(False) if has_ol else None
+        self.olabel_sr = read_shrunk(align16) if has_ol else None
         has_w = bool(self.mv[p]); p += 1
-        self.weight_sr = read_shrunk(False) if has_w else None
+        self.weight_sr = read_shrunk(align16) if has_w else None
         has_ns = bool(self.mv[p]); p += 1
-        self.ns_opt_sr = read_shrunk(False) if has_ns else None
+        self.ns_opt_sr = read_shrunk(align16) if has_ns else None
 
-        # BitVectorArcTypeStore::Read (@0xd6c960)
         bv_magic, = struct.unpack_from("<Q", self.mv, p); p += 8
         assert bv_magic == 0x4D8F865B47CA9D59
         assert self.mv[p] == 1; p += 1
@@ -1309,16 +1305,19 @@ class SplitCompactorFst:
         bv_words = struct.unpack_from(f"<{bv_nwords}Q", self.mv, p); p += bv_nwords * 8
         self.arc_bitmap = BitmapIndex(bv_words, bv_nbits)
 
-        # Next-state ShrunkDataAndReader
         self.nextstate_sr = read_shrunk(align16)
 
-        # FinalWeightStore::Read (@0xad9b50)
         fw_magic, = struct.unpack_from("<Q", self.mv, p); p += 8
         assert fw_magic == 0x98E81451B76657C4
         assert self.mv[p] == 1; p += 1
         self.final_states = read_ef()
         has_fw = bool(self.mv[p]); p += 1
-        self.final_w_sr = read_shrunk(False) if has_fw else None
+        self.final_w_sr = read_shrunk(align16) if has_fw else None
+        self._end_offset = p
+        self._final_set = (
+            {self.final_states.get(i): i for i in range(self.final_states.size)}
+            if self.final_states.size <= 8192 else None
+        )
 
         self._arc_cache: dict[int, list[tuple[int, int, float, int]]] = {}
         self._final_cache: dict[int, float] = {}
@@ -1331,11 +1330,15 @@ class SplitCompactorFst:
         w = self._final_cache.get(state)
         if w is not None:
             return w
-        pos = self.final_states.lower_bound(state)
-        if pos < self.final_states.size and self.final_states.get(pos) == state:
-            w = self._bin16_to_float(self.final_w_sr.get(pos)) if self.final_w_sr else 0.0
+        if self._final_set is not None:
+            pos = self._final_set.get(state)
+            w = (self._bin16_to_float(self.final_w_sr.get(pos)) if self.final_w_sr else 0.0) if pos is not None else float("inf")
         else:
-            w = float("inf")
+            pos = self.final_states.lower_bound(state)
+            if pos < self.final_states.size and self.final_states.get(pos) == state:
+                w = self._bin16_to_float(self.final_w_sr.get(pos)) if self.final_w_sr else 0.0
+            else:
+                w = float("inf")
         self._final_cache[state] = w
         return w
 
@@ -1358,6 +1361,262 @@ class SplitCompactorFst:
             out.append((il, ol, w, ns))
         self._arc_cache[state] = out
         return out
+
+
+def read_stlist_far(path: Path) -> dict[str, SplitCompactorFst]:
+    """Read an OpenFST STList .far archive containing SplitCompactor FSTs."""
+    raw = path.read_bytes()
+    mv = memoryview(raw)
+    magic, ver = struct.unpack_from("<II", mv, 0)
+    if magic != 0x7EB2F35C or ver != 1:
+        raise ValueError(f"Unsupported FAR header in {path}: {magic:#x} v{ver}")
+    n_entries, = struct.unpack_from("<Q", mv, len(raw) - 8)
+    toc_off = len(raw) - 8 - n_entries * 8
+    offsets = struct.unpack_from(f"<{n_entries}Q", mv, toc_off)
+    out = {}
+    for idx, off in enumerate(offsets):
+        end = offsets[idx + 1] if idx + 1 < len(offsets) else toc_off
+        kl, = struct.unpack_from("<i", mv, off)
+        key = bytes(mv[off + 4:off + 4 + kl]).decode("utf-8")
+        fst_off = off + 4 + kl
+        out[key] = SplitCompactorFst(mv[fst_off:end], base_offset=fst_off)
+    return out
+
+
+class SentenceBoundarySplitter:
+    """Exact port of SentenceBoundary2 / SBM0 (sb_model.bin)."""
+    _INITIALISM_RE = re.compile(r"^(?:[A-Za-z]\.){2,}[A-Za-z]?$")
+    _TERM_CHARS = frozenset(".!?\u2026\u3002\uff01\uff1f")
+    _CLOSERS = frozenset('"' + "'" + ")]}\u201d\u2019\u00bb")
+    _RSTRIP_CHARS = '.,!?;:' + '"' + "'" + ')]}\u2026\u201d\u2019'
+
+    def __init__(self, path: Path):
+        raw = path.read_bytes()
+        mv = memoryview(raw)
+        root, = struct.unpack_from("<I", mv, 0)
+        slots = _fb_slots(mv, root)
+        cfg = _fb_uoff(mv, root, slots[0])
+        cslots = _fb_slots(mv, cfg)
+        self.window = struct.unpack_from("<I", mv, cfg + cslots[1])[0] if len(cslots) > 1 and cslots[1] else 40
+        self.me = MaxEntClassifier(raw)
+
+    @classmethod
+    def _token_type(cls, tok: str) -> str:
+        if not tok:
+            return "nocase"
+        if cls._INITIALISM_RE.match(tok):
+            return "initialism"
+        if tok.isdigit():
+            return "number"
+        alphas = [ch for ch in tok if ch.isalpha()]
+        if not alphas:
+            return "nocase"
+        if all(ch.isupper() for ch in alphas):
+            return "all_caps"
+        if all(ch.islower() for ch in alphas):
+            return "lowercase"
+        if alphas[0].isupper() and all(ch.islower() for ch in alphas[1:]):
+            return "titlecase"
+        return "mixedcase"
+
+    @staticmethod
+    def _extract_left_tok(text: str, pos: int) -> str:
+        i = pos - 1
+        while i >= 0 and not text[i].isspace():
+            i -= 1
+        return text[i + 1:pos]
+
+    @classmethod
+    def _extract_right_tok(cls, text: str, pos: int) -> str:
+        n = len(text)
+        i = pos
+        while i < n and text[i].isspace():
+            i += 1
+        j = i
+        while j < n and not text[j].isspace():
+            j += 1
+        return text[i:j].rstrip(cls._RSTRIP_CHARS)
+
+    def split(self, text: str) -> list[str]:
+        s = text.strip()
+        if not s:
+            return []
+        chunks = [c.strip() for c in re.split(r"(?:\r?\n){2,}", s) if c.strip()]
+        out_sents: list[str] = []
+        for chunk in chunks:
+            n = len(chunk)
+            splits = [0]
+            i = 0
+            while i < n:
+                if chunk[i] in self._TERM_CHARS:
+                    p_start = i
+                    while i < n and chunk[i] in self._TERM_CHARS:
+                        i += 1
+                    p_end = i
+                    while i < n and chunk[i] in self._CLOSERS:
+                        i += 1
+                    if i >= n:
+                        break
+                    if chunk[i].isspace():
+                        punct_str = chunk[p_start:i]
+                        punct_only = chunk[p_start:p_end]
+                        punct_last = chunk[i - 1]
+                        left_tok = self._extract_left_tok(chunk, p_start)
+                        right_tok = self._extract_right_tok(chunk, i)
+                        ltype = self._token_type(left_tok)
+                        rtype = self._token_type(right_tok)
+                        feats = [
+                            [("punctuation", punct_only)],
+                            [("punctuation_last", punct_last)],
+                            [("left_context", left_tok)],
+                            [("right_context", right_tok)],
+                            [("left_context_type", ltype)],
+                            [("right_context_type", rtype)],
+                            [("left_context_type", ltype), ("right_context_type", rtype)],
+                            [("left_context_type", ltype), ("punctuation", punct_only), ("right_context_type", rtype)],
+                            [("left_context", left_tok), ("punctuation", punct_only), ("right_context_type", rtype)],
+                        ]
+                        if punct_str != punct_only:
+                            feats.append([("punctuation", punct_str)])
+                        if self.me.classify("model1", feats) == "sentence":
+                            while i < n and chunk[i].isspace():
+                                i += 1
+                            if i < n:
+                                splits.append(i)
+                        continue
+                i += 1
+            splits.append(n)
+            for a, b in zip(splits, splits[1:]):
+                part = chunk[a:b].strip()
+                if part:
+                    out_sents.append(part)
+        return out_sents or [s]
+
+
+class AffixWordSplitter:
+    """Exact port of AffixWordSplitterData + AffixComponentPronounce (affixes_en_us_android.far + affixes_params_en_us.pb)."""
+    def __init__(self, far_path: Path, params_path: Path, hlex: HamlexLexicon, phonology: dict):
+        self.fsts = read_stlist_far(far_path)
+        self.hlex = hlex
+        self.phonology = phonology
+        self.rules: list[dict] = []
+        for fnum, wt, val in parse_pb(params_path.read_bytes()):
+            if fnum == 1 and wt == 2:
+                r = {"affix": "", "pron": "", "is_suffix": True, "type": "", "req": False}
+                for sf, swt, sv in parse_pb(val):
+                    if sf == 1 and swt == 2:
+                        r["affix"] = safe_str(sv)
+                    elif sf == 2 and swt == 2:
+                        r["pron"] = safe_str(sv)
+                    elif sf == 3 and swt == 0:
+                        r["is_suffix"] = (sv == 1)
+                    elif sf == 4 and swt == 2:
+                        r["type"] = safe_str(sv)
+                    elif sf == 6 and swt == 0:
+                        r["req"] = bool(sv)
+                if r["affix"]:
+                    self.rules.append(r)
+
+    @staticmethod
+    def _run_byte_fst(fst: SplitCompactorFst, text: str) -> list[str]:
+        bs = text.encode("utf-8")
+        stack = [(fst.start, 0, bytearray())]
+        outs = set()
+        seen = set()
+        while stack:
+            st, idx, buf = stack.pop()
+            key = (st, idx, bytes(buf))
+            if key in seen:
+                continue
+            seen.add(key)
+            if idx == len(bs) and not math.isinf(fst.final_weight(st)):
+                outs.add(bytes(buf).decode("utf-8", errors="replace"))
+            for il, ol, _w, ns in fst.arcs(st):
+                if il == 0:
+                    nb = bytearray(buf)
+                    if ol > 0:
+                        nb.append(ol)
+                    stack.append((ns, idx, nb))
+                elif idx < len(bs) and il == bs[idx]:
+                    nb = bytearray(buf)
+                    if ol > 0:
+                        nb.append(ol)
+                    stack.append((ns, idx + 1, nb))
+        return sorted(outs)
+
+    def _syls_to_pron_str(self, syls: list[tuple[list[str], int]]) -> str:
+        parts = []
+        for phs, stress in syls:
+            for p in phs:
+                is_v = bool(self.phonology.get(p, {}).get(10, 0))
+                if is_v and stress == 101:
+                    parts.append(p + '"')
+                elif is_v and stress == 102:
+                    parts.append(p + "%")
+                elif p in ("@", "@`") and stress == 100:
+                    parts.append(p + "-")
+                else:
+                    parts.append(p)
+        return " ".join(parts)
+
+    def _append_affix_pron(self, base_syls: list[tuple[list[str], int]], affix_pron: str) -> list[tuple[list[str], int]]:
+        out = [(list(phs), st) for phs, st in base_syls]
+        if not affix_pron:
+            return out
+        for syl_chunk in affix_pron.split("."):
+            toks = [t for t in syl_chunk.strip().split() if t]
+            if not toks:
+                continue
+            phs, stress = [], 100
+            for sym in toks:
+                if sym.endswith('"'):
+                    stress, sym = 101, sym[:-1]
+                elif sym.endswith("%"):
+                    if stress != 101:
+                        stress = 102
+                    sym = sym[:-1]
+                elif sym.endswith("-"):
+                    sym = sym[:-1]
+                phs.append(sym)
+            if affix_pron.lstrip().startswith("."):
+                out.append((phs, stress))
+            else:
+                last_phs, last_st = out[-1]
+                out[-1] = (last_phs + phs, last_st)
+        return out
+
+    def pronounce(self, word: str, depth: int = 0) -> tuple[list[tuple[list[str], int]], dict, str] | None:
+        if depth > 1:
+            return None
+        for r in self.rules:
+            sfx = r["affix"]
+            if not r["is_suffix"] or not word.endswith(sfx) or len(word) <= len(sfx):
+                continue
+            raw_stem = word[:-len(sfx)]
+            rtype = r["type"]
+            sp_fst = self.fsts.get(f"{rtype}_SPELLING") if rtype else None
+            cands = self._run_byte_fst(sp_fst, raw_stem) if sp_fst is not None else [raw_stem]
+            if raw_stem not in cands:
+                cands.append(raw_stem)
+            for stem in cands:
+                res = self.hlex.lookup(stem)
+                if res is not None:
+                    base_syls = res["lists"][0][0]
+                    base_meta = res["meta"]
+                    src_tag = f"affix({stem}+{sfx})"
+                else:
+                    sub = self.pronounce(stem, depth + 1)
+                    if sub is None:
+                        continue
+                    base_syls, base_meta, sub_src = sub
+                    src_tag = f"{sub_src}+{sfx}"
+                pr_fst = self.fsts.get(f"{rtype}_PRON") if rtype else None
+                if pr_fst is not None:
+                    pstr = self._syls_to_pron_str(base_syls)
+                    if not self._run_byte_fst(pr_fst, pstr):
+                        continue
+                return self._append_affix_pron(base_syls, r["pron"]), base_meta, src_tag
+        return None
 
 
 class PhonologySpec:
@@ -1753,6 +2012,15 @@ class BurdockModel:
         self.vsm = VariantSelector(vsm_path, ovr_path) if vsm_path.exists() else None
         g2p_path = pack_dir / "g2p_m3_syls0_stress0_en-US.fst"
         self.g2p = G2pFstDecoder(g2p_path, self.phonology_spec) if g2p_path.exists() else None
+        sb_path = pack_dir / "sb_model.bin"
+        self.sbm = SentenceBoundarySplitter(sb_path) if sb_path.exists() else None
+        af_far = pack_dir / "affixes_en_us_android.far"
+        af_pb = pack_dir / "affixes_params_en_us.pb"
+        self.affix = (
+            AffixWordSplitter(af_far, af_pb, self.hlex, self.phonology)
+            if (self.hlex is not None and af_far.exists() and af_pb.exists())
+            else None
+        )
 
     def _load_constants(self):
         dt_map = {"FLOAT32": np.float32, "INT32": np.int32, "INT8": np.int8, "INT64": np.int64}
@@ -2190,7 +2458,7 @@ IPA_TO_XSAMPA = {
 
 
 def _pronounce_token(m: BurdockModel, tok: str, canonical_id: str | None = None,
-                     use_g2p: bool = True) -> tuple[list[list[tuple[list[str], int]]], dict, str]:
+                     use_g2p: bool = True, use_affix: bool = True) -> tuple[list[list[tuple[list[str], int]]], dict, str]:
     """Returns (variants_list, meta_dict, source_tag)."""
     if m.hlex is not None:
         if canonical_id:
@@ -2200,6 +2468,11 @@ def _pronounce_token(m: BurdockModel, tok: str, canonical_id: str | None = None,
         res = m.hlex.lookup(tok)
         if res is not None:
             return res["lists"][0], res["meta"], "hlex"
+
+    if use_affix and m.affix is not None:
+        af = m.affix.pronounce(tok)
+        if af is not None:
+            return [af[0]], af[1], af[2]
 
     if use_g2p and m.g2p is not None:
         syls = m.g2p.pronounce(tok)
@@ -2242,7 +2515,7 @@ def _append_possessive_s(syls: list[tuple[list[str], int]]) -> list[tuple[list[s
 
 
 def text_to_word_syllables(m: BurdockModel, text: str, xsampa: str | None = None,
-                           use_g2p: bool = True, debug_log=None):
+                           use_g2p: bool = True, use_affix: bool = True, debug_log=None):
     if xsampa:
         words = []
         for w in [x.strip() for x in xsampa.split("|") if x.strip()]:
@@ -2283,9 +2556,9 @@ def text_to_word_syllables(m: BurdockModel, text: str, xsampa: str | None = None
     resolved = []
     for idx, (rtok, tok) in enumerate(zip(raw_tokens, lower_tokens)):
         canon_id = m.hcm.resolve(idx, raw_tokens, lower_tokens) if m.hcm is not None else None
-        vars_list, meta, src = _pronounce_token(m, tok, canonical_id=canon_id, use_g2p=use_g2p)
+        vars_list, meta, src = _pronounce_token(m, tok, canonical_id=canon_id, use_g2p=use_g2p, use_affix=use_affix)
         if not vars_list and tok.endswith("'s") and len(tok) > 2:
-            base_vars, meta, src = _pronounce_token(m, tok[:-2], use_g2p=use_g2p)
+            base_vars, meta, src = _pronounce_token(m, tok[:-2], use_g2p=use_g2p, use_affix=use_affix)
             if base_vars:
                 vars_list = [_append_possessive_s(base_vars[0])]
                 src += "+'s"
@@ -2334,7 +2607,7 @@ def text_to_word_syllables(m: BurdockModel, text: str, xsampa: str | None = None
         out_words.append((tok, syls, meta))
         if idx < len(bare_words) - 1 and tp is not None:
             pname = punctuation_name(tp)
-            if pname in ("COMMA", "SEMICOLON", "COLON", "EM_DASH", "PERIOD", "QUESTIONMARK", "EXCLAIMATIONMARK", "ELLIPSIS"):
+            if pname in ("COMMA", "SEMICOLON", "COLON", "EM_DASH"):
                 out_words.append(("sil", [(["sil"], 100)], {"syntax": 11, "punct": pname}))
     return out_words
 
@@ -2401,7 +2674,8 @@ def build_feature_feeds(m: BurdockModel, words_syls, speaker: str = "hol",
         sent_x[0, 0, genders.index(spk_gender)] = 1.0
     if speaker in speakers:
         sent_x[0, 0, 2 + speakers.index(speaker)] = 1.0
-    sent_x[0, 0, 146] = float(_sigmoid(1.0))
+    n_phrases = 1 + sum(1 for w in norm_words if w[0] == "sil")
+    sent_x[0, 0, 146] = float(_sigmoid(float(n_phrases)))
 
     # 2. Word [W, 1, 105] (exact WordFeature semantics from 0x65e660)
     word_x = np.zeros((W, 1, 105), dtype=np.float32)
@@ -2479,10 +2753,10 @@ def build_feature_feeds(m: BurdockModel, words_syls, speaker: str = "hol",
                        n_syl0, n_syl1, n_syl2, next_c, prev_c]
         word_x[wi, 0, 94:105] = _sigmoid(np.array(scalars, dtype=np.float32))
 
-    # 3. Syllable [S, 1, 68]
+    # 3. Syllable [S, 1, 68] (phrase-scoped scalars matching SyllableFeature @0x65ddc0)
     syl_x = np.zeros((S, 1, 68), dtype=np.float32)
-    syl_is_stressed = [flat_syls[s][1] == 101 for s in range(S)]
-    non_sil_s = max(1, S - 2)
+    syl_is_sil = [flat_syls[s][0] == ["sil"] for s in range(S)]
+    syl_is_stressed = [flat_syls[s][1] == 101 and not syl_is_sil[s] for s in range(S)]
     for si in range(S):
         phs, stress, wi, pos_w, n_sw = flat_syls[si]
         for c, sj in enumerate((si, si + 1, si + 2)):
@@ -2498,16 +2772,29 @@ def build_feature_feeds(m: BurdockModel, words_syls, speaker: str = "hol",
             else:
                 syl_x[si, 0, 57 + c] = 0.5
 
-        if phs == ["sil"]:
+        if syl_is_sil[si]:
             rest = [0, 0, 0, 0, 0, 0, 0, 0]
         else:
-            s_idx = si - 1
-            s_rem = non_sil_s - 1 - s_idx
-            st_before = sum(1 for j in range(1, si) if syl_is_stressed[j] and flat_syls[j][0] != ["sil"])
-            st_after = sum(1 for j in range(si + 1, S - 1) if syl_is_stressed[j] and flat_syls[j][0] != ["sil"])
-            nxt_st = next((j - si for j in range(si + 1, S - 1) if syl_is_stressed[j] and flat_syls[j][0] != ["sil"]), 0)
-            prv_st = next((si - j for j in range(si - 1, 0, -1) if syl_is_stressed[j] and flat_syls[j][0] != ["sil"]), 0)
-            rest = [st_before, s_idx, pos_w, st_after, s_rem, n_sw - 1 - pos_w, nxt_st, prv_st]
+            st_before = s_before = 0
+            nxt_st = prv_st = 0
+            for j in range(si - 1, 0, -1):
+                if syl_is_sil[j]:
+                    break
+                s_before += 1
+                if syl_is_stressed[j]:
+                    st_before += 1
+                    if prv_st == 0:
+                        prv_st = si - j
+            st_after = s_after = 0
+            for j in range(si + 1, S - 1):
+                if syl_is_sil[j]:
+                    break
+                s_after += 1
+                if syl_is_stressed[j]:
+                    st_after += 1
+                    if nxt_st == 0:
+                        nxt_st = j - si
+            rest = [st_before, s_before, pos_w, st_after, s_after, n_sw - 1 - pos_w, nxt_st, prv_st]
         syl_x[si, 0, 60:68] = _sigmoid(np.array(rest, dtype=np.float32))
 
     # 4. Phoneme [P, 1, 223]
@@ -2640,7 +2927,8 @@ def vocode_mcep_bap(frames: np.ndarray, sr: int = 24000, hop_sec: float = 0.005,
                     pf_beta: float = 0.221581, max_voiced_hz: float = 7000.0,
                     bap_scale: float = 1.0, vuv_thresh: float = 0.0,
                     unvoiced_db: float = -6.0, use_drc: bool = True,
-                    mute_silences: bool = True, normalize: bool = True) -> np.ndarray:
+                    mute_silences: bool = True, normalize: bool = True,
+                    return_raw: bool = False) -> np.ndarray:
     trim_frames = int(round(trim_start_sec / hop_sec))
     if frames.shape[0] > trim_frames + 2:
         frames = frames[trim_frames:]
@@ -2723,6 +3011,8 @@ def vocode_mcep_bap(frames: np.ndarray, sr: int = 24000, hop_sec: float = 0.005,
         y_out[s0:s0 + seg_len] += y_harm + y_noise
 
     y = y_out[:F * hop] * output_gain
+    if return_raw:
+        return y.astype(np.float32)
     if use_drc:
         y = AdaptiveDynamicRangeCompression(output_gain, float(sr)).process(y)
     if normalize and np.max(np.abs(y)) > 0:
@@ -2759,6 +3049,8 @@ def main():
     ap.add_argument("--no-drc", action="store_true", help="Disable AdaptiveDynamicRangeCompression")
     ap.add_argument("--no-normalize", action="store_true", help="Disable peak normalization (output 16-bit Vocaine scale)")
     ap.add_argument("--no-mute-silences", action="store_true")
+    ap.add_argument("--no-sb-split", action="store_true", help="Disable SBM0 multi-sentence boundary splitting")
+    ap.add_argument("--no-affix", action="store_true", help="Disable affixes_en_us_android.far morphological suffix rules")
     ap.add_argument("--no-g2p", action="store_true", help="Disable native G2P FST for OOV words")
     ap.add_argument("--debug-frontend", action="store_true", help="Print homograph/variant/OOV frontend trace")
     ap.add_argument("--inspect-frames", action="store_true", help="Print frame table to stderr/log")
@@ -2769,32 +3061,54 @@ def main():
     log = sys.stderr if args.stdout else sys.stdout
 
     model = BurdockModel(args.pack_dir, args.burdock_dir)
-    words_syls = text_to_word_syllables(
-        model, args.text, xsampa=args.xsampa, use_g2p=not args.no_g2p,
-        debug_log=log if args.debug_frontend else None,
-    )
-    phone_names, feed = build_feature_feeds(model, words_syls, speaker=args.speaker, dur_scale=args.dur_scale)
-    outs = run_burdock_graph(model, feed, coarse_mode=args.coarse_mode,
-                             coarse_radius=args.coarse_radius, lstm_order=args.lstm_order,
-                             use_hybrid=not args.no_hybrid_quant)
-
-    durs = outs[94].ravel()
-    phone_frames = outs[95].ravel()
-    frames = outs[190][:, 0, :]
-
-    print(f"Utterance phonemes: {phone_names}", file=log)
-    print(f"Rounded durations (s): {np.round(durs, 3).tolist()} (total={durs.sum():.3f}s)", file=log)
-
-    if args.inspect_frames:
-        inspect_predicted_frames(frames, phone_names, phone_frames, file=log)
-
     gain = model.speakers.get(args.speaker, 1.0)
-    wav = vocode_mcep_bap(
-        frames, sr=24000, hop_sec=0.005, output_gain=gain,
-        pf_beta=args.pf_beta, bap_scale=args.bap_scale, vuv_thresh=args.vuv_thresh,
-        use_drc=not args.no_drc, mute_silences=not args.no_mute_silences,
-        normalize=not args.no_normalize,
-    )
+
+    if args.xsampa or args.no_sb_split or model.sbm is None:
+        sentences = [args.text]
+    else:
+        sentences = model.sbm.split(args.text)
+        if args.debug_frontend and len(sentences) > 1:
+            print(f"[SBM0] split into {len(sentences)} sentences: {sentences}", file=log)
+
+    raw_chunks = []
+    for s_idx, sent_txt in enumerate(sentences):
+        if len(sentences) > 1 and args.debug_frontend:
+            print(f"[sentence {s_idx + 1}/{len(sentences)}] {sent_txt!r}", file=log)
+        words_syls = text_to_word_syllables(
+            model, sent_txt, xsampa=args.xsampa,
+            use_g2p=not args.no_g2p, use_affix=not args.no_affix,
+            debug_log=log if args.debug_frontend else None,
+        )
+        phone_names, feed = build_feature_feeds(model, words_syls, speaker=args.speaker, dur_scale=args.dur_scale)
+        outs = run_burdock_graph(model, feed, coarse_mode=args.coarse_mode,
+                                 coarse_radius=args.coarse_radius, lstm_order=args.lstm_order,
+                                 use_hybrid=not args.no_hybrid_quant)
+        durs = outs[94].ravel()
+        phone_frames = outs[95].ravel()
+        frames = outs[190][:, 0, :]
+
+        print(f"Utterance phonemes: {phone_names}", file=log)
+        print(f"Rounded durations (s): {np.round(durs, 3).tolist()} (total={durs.sum():.3f}s)", file=log)
+        if args.inspect_frames:
+            inspect_predicted_frames(frames, phone_names, phone_frames, file=log)
+
+        chunk = vocode_mcep_bap(
+            frames, sr=24000, hop_sec=0.005, output_gain=gain,
+            pf_beta=args.pf_beta, bap_scale=args.bap_scale, vuv_thresh=args.vuv_thresh,
+            use_drc=False, mute_silences=not args.no_mute_silences,
+            normalize=False, return_raw=True,
+        )
+        raw_chunks.append(chunk)
+        if s_idx + 1 < len(sentences):
+            raw_chunks.append(np.zeros(int(24000 * 0.20), dtype=np.float32))
+
+    y = np.concatenate(raw_chunks) if len(raw_chunks) > 1 else raw_chunks[0]
+    if not args.no_drc:
+        y = AdaptiveDynamicRangeCompression(gain, 24000.0).process(y.astype(np.float64)).astype(np.float32)
+    if not args.no_normalize and np.max(np.abs(y)) > 0:
+        wav = (y / np.max(np.abs(y)) * 0.85).astype(np.float32)
+    else:
+        wav = np.clip(y / 32768.0, -1.0, 1.0).astype(np.float32)
 
     if args.stdout:
         sys.stdout.buffer.write(wav.astype("<f4").tobytes())
