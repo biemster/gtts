@@ -528,7 +528,7 @@ def _compile_vpack_meta(pack_dir: Path, graph_doc: dict) -> bytes:
             if d.get(12) == fam and d.get(9, 0) == 0: f1b[d[13]].append(d.get(3, 0))
         for fid in sorted(f1b):
             for ctx in sorted(f1b[fid]):
-                feat_slots.extend(struct.pack("<BBHHIi", fam, 0, fid, ctx, col, 0))
+                feat_slots.extend(struct.pack("<BBHH2xIi", fam, 0, fid, ctx, col, 0))
                 col += 1
         f2c = defaultdict(list)
         for fk, vals in f2.items():
@@ -537,14 +537,14 @@ def _compile_vpack_meta(pack_dir: Path, graph_doc: dict) -> bytes:
         for fid in sorted(f2c):
             for ctx, vals in sorted(f2c[fid], key=lambda x: x[0]):
                 voff = add_str("\x01".join(str(x) for x in vals))
-                feat_slots.extend(struct.pack("<BBHHII", fam, 1, fid, ctx, col, voff))
+                feat_slots.extend(struct.pack("<BBHH2xII", fam, 1, fid, ctx, col, voff))
                 col += len(vals)
         f1s = defaultdict(list)
         for d in f1:
             if d.get(12) == fam and d.get(9, 0) == 1: f1s[d[13]].append(d.get(3, 0))
         for fid in sorted(f1s):
             for ctx in sorted(f1s[fid]):
-                feat_slots.extend(struct.pack("<BBHHIi", fam, 2, fid, ctx, col, 0))
+                feat_slots.extend(struct.pack("<BBHH2xIi", fam, 2, fid, ctx, col, 0))
                 col += 1
         fam_dims[fam] = col
 
@@ -618,9 +618,9 @@ def _compile_vpack_meta(pack_dir: Path, graph_doc: dict) -> bytes:
     pack_clusters(2, codas); pack_clusters(3, ex_co)
 
     sr_recs = bytearray()
-    for _st_l, en_l in reversed(st_ranges_raw):
+    for grp_idx, (_st_l, en_l) in enumerate(reversed(st_ranges_raw)):
         for suf in en_l:
-            sr_recs.extend(struct.pack("<II", len(sr_recs) // 8, add_str(suf)))
+            sr_recs.extend(struct.pack("<II", grp_idx, add_str(suf)))
 
     spk_recs = bytearray()
     for sname, gen, ogain in speakers:

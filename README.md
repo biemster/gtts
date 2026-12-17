@@ -1,4 +1,25 @@
-# Pure-Python/NumPy Burdock TTS (`gtts.py`)
+# Standalone Embedded Burdock TTS (`gtts.c` + `gtts.py`)
+
+A zero-dependency C11 engine (`gtts.c`, static `musl` with AVX2+FMA / NEON SIMD) and pure-Python/NumPy reference implementation (`gtts.py`) for Google's embedded `en-us-x-multi` (`en_us_x_embedded_valerian_vocoded`) voice pack.
+
+## C11 Engine Build & Usage
+
+```bash
+# 1. Compile voice pack + TFLite model into single 64B-aligned mmap bundle
+./analyze_tflite.py googletts/en-us-x-multi/burdock_valerian_model.tflite \
+  --export-pack ./googletts/en-us-x-multi ./en_us.vpack
+
+# 2. Build zero-dependency native C11 binary (or LDFLAGS="-static" with musl)
+make
+
+# 3. Synthesize to WAV or stream FLOAT_LE 24 kHz mono PCM to ALSA
+./gtts en_us.vpack --text 'Dr. Smith paid $12.50 on 12/16/2026 at 4:09 pm for 3/4 kg of coffee in Chapter IV! Will he house the 23 guests?' --out c_out.wav
+./gtts en_us.vpack --text 'Hello world' --speaker tpd --stdout | aplay -r24000 -fFLOAT_LE -c1
+```
+
+---
+
+## Python Reference (`gtts.py`)
 
 A zero-TensorFlow, pack-driven reference implementation of Google's embedded `en-us-x-multi` (`en_us_x_embedded_valerian_vocoded`) TTS engine, featuring:
 - **Pack-Driven Configuration (`PackConfig`)**: Dynamically loads speaker genders/gains (`VoiceParams`), `TRIM_START` (`SilenceModificationStream`), frame/DSP constants (`burdock_frame_config.pb`, `engine_config_*.pb`), TFLite tensor bindings (`chive_model_fused.pb`), and declarative linguistic feature offsets (`burdock_model.params.pb`) directly from the pack.

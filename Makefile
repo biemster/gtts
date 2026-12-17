@@ -1,6 +1,8 @@
-CC ?= cc
-CFLAGS_COMMON = -std=c11 -O3 -Wall -Wextra -Wno-unused-parameter -D_POSIX_C_SOURCE=200809L
-LDFLAGS_COMMON = -lm
+CC       ?= cc
+CFLAGS   ?= -O3 -fno-math-errno -ffp-contract=fast -std=c11 -Wall -Wextra -Werror=implicit-function-declaration -D_POSIX_C_SOURCE=200809L
+CPPFLAGS ?=
+LDFLAGS  ?=
+LDLIBS   ?= -lm
 
 UNAME_M := $(shell uname -m)
 ifeq ($(UNAME_M),x86_64)
@@ -11,17 +13,25 @@ else
   ARCH_FLAGS ?=
 endif
 
-all: gtts
+SRCS := gtts.c
+OBJS := $(SRCS:%.c=build/%.o)
+BIN  := gtts
 
-gtts: gtts.c
-	$(CC) $(CFLAGS_COMMON) $(ARCH_FLAGS) -o $@ $< $(LDFLAGS_COMMON)
+.PHONY: all clean asan
 
-# Cross-compile static binaries via zig cc (optional: `make static-x86_64 static-aarch64`)
-static-x86_64: gtts.c
-	zig cc -target x86_64-linux-musl $(CFLAGS_COMMON) -mavx2 -mfma -static -o gtts-x86_64 $< $(LDFLAGS_COMMON)
+all: $(BIN)
 
-static-aarch64: gtts.c
-	zig cc -target aarch64-linux-musl $(CFLAGS_COMMON) -mcpu=generic+neon -static -o gtts-aarch64 $< $(LDFLAGS_COMMON)
+$(BIN): $(OBJS)
+	$(CC) $(CFLAGS) $(ARCH_FLAGS) $(OBJS) $(LDFLAGS) $(LDLIBS) -o $@
+
+build/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(ARCH_FLAGS) -c $< -o $@
+
+asan: CFLAGS = -O1 -g -std=c11 -Wall -Wextra -Werror=implicit-function-declaration -D_POSIX_C_SOURCE=200809L -fsanitize=address,undefined -fno-omit-frame-pointer
+asan: LDFLAGS += -fsanitize=address,undefined
+asan: ARCH_FLAGS =
+asan: clean $(BIN)
 
 clean:
-	rm -f gtts gtts-x86_64 gtts-aarch64
+	rm -rf build $(BIN)
