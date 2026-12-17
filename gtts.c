@@ -1503,11 +1503,18 @@ typedef struct {
     int n_subp, n_nw, n_pw, n_aw, n_ns, n_ps, n_cn, n_pc, n_pt, n_rn, n_rs;
 } DisambigRule;
 
+typedef struct { const char *key; int rule_idx; } DisambigIdx;
 typedef struct {
     DisambigRule *rules;
     int n_rules;
+    DisambigIdx *idx;
+    int n_idx;
     FarArchive map_far;
 } Disambiguator;
+
+static int dis_idx_cmp(const void *a, const void *b) {
+    return strcmp(((const DisambigIdx *)a)->key, ((const DisambigIdx *)b)->key);
+}
 
 static void add_str_list(char ***arr, int *cnt, const uint8_t *b, size_t n) {
     *arr = xrealloc(*arr, (size_t)(*cnt + 1) * sizeof(char *));
@@ -1567,6 +1574,15 @@ static void disambig_init(Disambiguator *da, BlobView rules_bv, BlobView map_bv)
         if (da->n_rules == cap) { cap *= 2; da->rules = xrealloc(da->rules, (size_t)cap * sizeof(DisambigRule)); }
         da->rules[da->n_rules++] = r;
     }
+    int tot_k = 0;
+    for (int i = 0; i < da->n_rules; i++) tot_k += da->rules[i].n_keys;
+    da->idx = xmalloc((size_t)(tot_k ? tot_k : 1) * sizeof(DisambigIdx));
+    for (int i = 0; i < da->n_rules; i++) {
+        for (int k = 0; k < da->rules[i].n_keys; k++) {
+            da->idx[da->n_idx++] = (DisambigIdx){da->rules[i].keys[k], i};
+        }
+    }
+    qsort(da->idx, (size_t)da->n_idx, sizeof(DisambigIdx), dis_idx_cmp);
 }
 
 static int str_in_arr(const char *s, char **arr, int n) {
@@ -1603,8 +1619,15 @@ static const char *disambig_resolve(const Disambiguator *da, HomographModel *hcm
                                     const char **pos_c, const char **fpos, int nt, int *is_gram_out) {
     const char *key = ltoks[idx];
     const DisambigRule *cands[64]; int nc = 0;
-    for (int i = 0; i < da->n_rules && nc < 64; i++) {
-        if (str_in_arr(key, da->rules[i].keys, da->rules[i].n_keys)) cands[nc++] = &da->rules[i];
+    if (da->n_idx > 0) {
+        int lo = 0, hi = da->n_idx;
+        while (lo < hi) {
+            int mid = (lo + hi) >> 1;
+            if (strcmp(da->idx[mid].key, key) < 0) lo = mid + 1; else hi = mid;
+        }
+        for (int p = lo; p < da->n_idx && strcmp(da->idx[p].key, key) == 0 && nc < 64; p++) {
+            cands[nc++] = &da->rules[da->idx[p].rule_idx];
+        }
     }
     if (nc > 0) {
         const char *pw = idx > 0 ? ltoks[idx - 1] : "", *nw = idx + 1 < nt ? ltoks[idx + 1] : "";
@@ -2419,11 +2442,17 @@ static void g2p_init(G2pEngine *g, const VpackCtx *vp, BlobView bv) {
 static int g2p_pronounce(const G2pEngine *g, const VpackCtx *vp, const char *word, PronVar *pv_out) {
     if (!g->fst.numstates) return 0;
     uint32_t in_ids[64]; int n_in = 0;
-    for (const char *p = word; *p && n_in < 64; p++) {
-        char ch[2] = {(char)tolower((unsigned char)*p), '\0'};
+    for (const unsigned char *p = (const unsigned char *)word; *p && n_in < 64; ) {
+        size_t cl = 1;
+        if ((*p & 0xE0) == 0xC0) cl = 2;
+        else if ((*p & 0xF0) == 0xE0) cl = 3;
+        else if ((*p & 0xF8) == 0xF0) cl = 4;
+        char ch[8] = {0};
+        for (size_t k = 0; k < cl && p[k]; k++) ch[k] = (cl == 1) ? (char)tolower(p[k]) : (char)p[k];
         for (uint32_t i = 0; i < g->fst.n_isym; i++) {
             if (strcmp(g->fst.isymbols[i], ch) == 0) { in_ids[n_in++] = i; break; }
         }
+        for (size_t k = 0; k < cl && *p; k++) p++;
     }
     if (n_in == 0) return 0;
     typedef struct { float cost; uint16_t pos; int16_t ds; int64_t fs; uint8_t phs[48]; uint8_t nph; } GNode;
@@ -2767,9 +2796,49 @@ static inline int32_t dot_i8(const int8_t *a, const int8_t *b, int K) {
     return sum;
 }
 
+static inline void dot_i8_x4(const int8_t *a, const int8_t *b0, const int8_t *b1,
+                             const int8_t *b2, const int8_t *b3, int K, int32_t out4[4]) {
+    int k = 0;
+#if defined(__AVX2__)
+    __m256i a0 = _mm256_setzero_si256(), a1 = a0, a2 = a0, a3 = a0;
+    for (; k + 16 <= K; k += 16) {
+        __m256i va = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(a + k)));
+        a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(va, _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(b0 + k)))));
+        a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(va, _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(b1 + k)))));
+        a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(va, _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(b2 + k)))));
+        a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(va, _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(b3 + k)))));
+    }
+    __m256i s01 = _mm256_hadd_epi32(a0, a1), s23 = _mm256_hadd_epi32(a2, a3);
+    __m256i s0123 = _mm256_hadd_epi32(s01, s23);
+    __m128i lo = _mm256_castsi256_si128(s0123), hi = _mm256_extracti128_si256(s0123, 1);
+    __m128i tot = _mm_add_epi32(lo, hi);
+    int32_t tmp[4]; _mm_storeu_si128((__m128i *)tmp, tot);
+    out4[0] = tmp[0]; out4[1] = tmp[1]; out4[2] = tmp[2]; out4[3] = tmp[3];
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    int32x4_t a0 = vdupq_n_s32(0), a1 = a0, a2 = a0, a3 = a0;
+    for (; k + 16 <= K; k += 16) {
+        int8x16_t va = vld1q_s8(a + k);
+        int8x8_t val = vget_low_s8(va), vah = vget_high_s8(va);
+        int8x16_t vb0 = vld1q_s8(b0 + k), vb1 = vld1q_s8(b1 + k), vb2 = vld1q_s8(b2 + k), vb3 = vld1q_s8(b3 + k);
+        a0 = vpadalq_s16(vpadalq_s16(a0, vmull_s8(val, vget_low_s8(vb0))), vmull_s8(vah, vget_high_s8(vb0)));
+        a1 = vpadalq_s16(vpadalq_s16(a1, vmull_s8(val, vget_low_s8(vb1))), vmull_s8(vah, vget_high_s8(vb1)));
+        a2 = vpadalq_s16(vpadalq_s16(a2, vmull_s8(val, vget_low_s8(vb2))), vmull_s8(vah, vget_high_s8(vb2)));
+        a3 = vpadalq_s16(vpadalq_s16(a3, vmull_s8(val, vget_low_s8(vb3))), vmull_s8(vah, vget_high_s8(vb3)));
+    }
+    out4[0] = vaddvq_s32(a0); out4[1] = vaddvq_s32(a1); out4[2] = vaddvq_s32(a2); out4[3] = vaddvq_s32(a3);
+#else
+    out4[0] = out4[1] = out4[2] = out4[3] = 0;
+#endif
+    for (; k < K; k++) {
+        int32_t ak = a[k];
+        out4[0] += ak * b0[k]; out4[1] += ak * b1[k]; out4[2] += ak * b2[k]; out4[3] += ak * b3[k];
+    }
+}
+
 static void hybrid_fc(const float *x, int B, int K, const int8_t *w8, const int32_t *rsums, float ws,
                       const float *bias, float *out, int N, int act, int use_hybrid) {
-    int8_t *xq = xmalloc((size_t)K);
+    int8_t xq_stk[2048];
+    int8_t *xq = (K <= 2048) ? xq_stk : xmalloc((size_t)K);
     for (int b = 0; b < B; b++) {
         const float *xr = x + (size_t)b * K;
         float *orow = out + (size_t)b * N;
@@ -2777,10 +2846,19 @@ static void hybrid_fc(const float *x, int B, int K, const int8_t *w8, const int3
             float xs; int32_t zp;
             quant_row_asym(xr, K, xq, &xs, &zp);
             float eff = xs * ws;
-            for (int n = 0; n < N; n++) {
+            int n = 0;
+            for (; n + 4 <= N; n += 4) {
+                int32_t acc4[4];
+                dot_i8_x4(xq, w8 + (size_t)n * K, w8 + (size_t)(n + 1) * K,
+                          w8 + (size_t)(n + 2) * K, w8 + (size_t)(n + 3) * K, K, acc4);
+                for (int j = 0; j < 4; j++) {
+                    float v = (float)(acc4[j] - zp * rsums[n + j]) * eff + (bias ? bias[n + j] : 0.0f);
+                    orow[n + j] = apply_act(v, act);
+                }
+            }
+            for (; n < N; n++) {
                 int32_t acc = dot_i8(xq, w8 + (size_t)n * K, K) - zp * rsums[n];
-                float v = (float)acc * eff + (bias ? bias[n] : 0.0f);
-                orow[n] = apply_act(v, act);
+                orow[n] = apply_act((float)acc * eff + (bias ? bias[n] : 0.0f), act);
             }
         } else {
             for (int n = 0; n < N; n++) {
@@ -2791,34 +2869,45 @@ static void hybrid_fc(const float *x, int B, int K, const int8_t *w8, const int3
             }
         }
     }
-    free(xq);
+    if (xq != xq_stk) free(xq);
 }
 
 /* ------------------------------------------------------------------------- */
 /* Cooley-Tukey Radix-2 1024-pt FFT & Vocaine DSP Vocoder + DRC              */
 /* ------------------------------------------------------------------------- */
+static float fft_tw_re[512], fft_tw_im[512];
+static int fft_tw_ready = 0;
+static void fft_init_tw(int n) {
+    if (fft_tw_ready) return;
+    for (int j = 0; j < n / 2; j++) {
+        double a = -2.0 * M_PI * j / n;
+        fft_tw_re[j] = (float)cos(a); fft_tw_im[j] = (float)sin(a);
+    }
+    fft_tw_ready = 1;
+}
+
 static void fft_radix2(float *re, float *im, int n, int inv) {
+    fft_init_tw(n);
     for (int i = 1, j = 0; i < n; i++) {
         int bit = n >> 1;
         for (; j & bit; bit >>= 1) j ^= bit;
         j ^= bit;
         if (i < j) {
             float tr = re[i]; re[i] = re[j]; re[j] = tr;
-            float ti = im[i]; im[i] = im[j]; im[j] = ti;
+            float ti = im[i]; im[i] = im[j]; im[i] = im[i]; im[j] = ti;
         }
     }
     for (int len = 2; len <= n; len <<= 1) {
-        double ang = (inv ? 2.0 : -2.0) * M_PI / len;
-        float wlr = (float)cos(ang), wli = (float)sin(ang);
+        int step = n / len, half = len >> 1;
         for (int i = 0; i < n; i += len) {
-            float wr = 1.0f, wi = 0.0f;
-            for (int j = 0; j < len / 2; j++) {
+            for (int j = 0; j < half; j++) {
+                float wr = fft_tw_re[j * step];
+                float wi = inv ? -fft_tw_im[j * step] : fft_tw_im[j * step];
                 float ur = re[i + j], ui = im[i + j];
-                float vr = re[i + j + len / 2] * wr - im[i + j + len / 2] * wi;
-                float vi = re[i + j + len / 2] * wi + im[i + j + len / 2] * wr;
+                float vr = re[i + j + half] * wr - im[i + j + half] * wi;
+                float vi = re[i + j + half] * wi + im[i + j + half] * wr;
                 re[i + j] = ur + vr; im[i + j] = ui + vi;
-                re[i + j + len / 2] = ur - vr; im[i + j + len / 2] = ui - vi;
-                float nwr = wr * wlr - wi * wli; wi = wr * wli + wi * wlr; wr = nwr;
+                re[i + j + half] = ur - vr; im[i + j + half] = ui - vi;
             }
         }
     }
@@ -2917,7 +3006,13 @@ static float *vocode_frames(const float *frames, int F, const VpackMetaHdr *m, f
                 double amp = ak * sqrt(fmax(0.0, 1.0 - apk * apk)) * scl;
                 double pk = hph[k] + (rng_u01() * 2.0 - 1.0) * M_PI * apk * 0.5;
                 double wstep = 2.0 * M_PI * fk / sr;
-                for (int i = 0; i < seg; i++) y[(size_t)t * hop + i] += (float)(amp * cos(wstep * i + pk) * win[i]);
+                double cc = cos(pk), sc = sin(pk), cw = cos(wstep), sw = sin(wstep);
+                float *yt = y + (size_t)t * hop;
+                for (int i = 0; i < seg; i++) {
+                    yt[i] += (float)(amp * cc * win[i]);
+                    double nc = cc * cw - sc * sw;
+                    sc = sc * cw + cc * sw; cc = nc;
+                }
                 hph[k] = fmod(hph[k] + wstep * hop, 2.0 * M_PI);
             }
         } else {

@@ -658,35 +658,54 @@ def _compile_vpack_meta(pack_dir: Path, graph_doc: dict) -> bytes:
     return meta_hdr + spk_recs + feat_slots + ph_recs + (b"\x00" * pad_cl) + cl_recs + sr_recs + str_pool
 
 
+def _discover_pipeline_resources(pack_dir: Path) -> dict[str, Path]:
+    res = {}
+    pp = next((p for p in sorted(pack_dir.glob("*.pipeline.pb")) if "backend" not in p.name), None) or (pack_dir / "pipeline.pb")
+    if pp.exists():
+        for fn, wt, val in _pb(pp.read_bytes()):
+            if fn == 3 and wt == 2:
+                rn = next((v.decode("utf-8", "replace") for k, t, v in _pb(val) if k == 1 and t == 2), "")
+                rp = next((v for k, t, v in _pb(val) if k == 3 and t == 2), b"")
+                if rp:
+                    for m in re.finditer(rb"[A-Za-z0-9_.-]+\.(?:pb|bin|fb|far|fst|tflite)|[a-z]{2}_morphology|en_morphology", rp):
+                        cand = pack_dir / m.group(0).decode("ascii")
+                        if cand.exists() and rn not in res:
+                            res[rn] = cand
+    return res
+
+
 def export_vpack(pack_dir: Path, out_vpack: Path, graph_doc: dict, weights_bytes: bytes):
+    res = _discover_pipeline_resources(pack_dir)
     blobs: list[tuple[str, bytes]] = [
         ("weights", weights_bytes),
         ("graph", _compile_vpack_graph(graph_doc)),
         ("meta", _compile_vpack_meta(pack_dir, graph_doc)),
     ]
-    asset_files = [
-        ("hlex", "en_us.hlex.bin"),
-        ("hcm", "homographs_model_en_us_embedded.bin"),
-        ("vsm", "variant_selection_model_en_us_embedded.bin"),
-        ("sbm", "sb_model.bin"),
-        ("g2p", "g2p_m3_syls0_stress0_en-US.fst"),
-        ("affixes_far", "affixes_en_us_android.far"),
-        ("affixes_pb", "affixes_params_en_us.pb"),
-        ("mapping_far", "mapping_grammar_en.far"),
-        ("roman_far", "roman_numeral_android.far"),
-        ("roman_ctx", "roman_numeral_contexts.pb"),
-        ("verbalize_far", "verbalize_embedded_android.far"),
-        ("pronounce_far", "en_us_pronounce.far"),
-        ("disambig_pb", "disambiguation_rules_en_us.pb"),
-        ("rewrite_pb", "regexp_rewrite_embedded.pb"),
-        ("punct_pb", "punctuation.pb"),
-        ("var_ovr_pb", "variant_overrides_en_us.pb"),
-        ("tn_params_pb", "textnorm_params_embedded_en_us.pb"),
-        ("morph", "en_morphology"),
-        ("lettuce_fb", "lettuce_model.fb"),
+    asset_specs = [
+        ("hlex", "lexicon", "en_us.hlex.bin"),
+        ("hcm", "homograph_classifier_model_resource", "homographs_model_en_us_embedded.bin"),
+        ("vsm", "variant_selection_model_data_resource", "variant_selection_model_en_us_embedded.bin"),
+        ("sbm", "sentence_boundary_model_resource", "sb_model.bin"),
+        ("g2p", "learned_fst_g2p_mapper", "g2p_m3_syls0_stress0_en-US.fst"),
+        ("affixes_far", "affix_word_splitter_grm", "affixes_en_us_android.far"),
+        ("affixes_pb", "affix_word_splitter", "affixes_params_en_us.pb"),
+        ("mapping_far", "homograph_mapping_grammar", "mapping_grammar_en.far"),
+        ("roman_far", "classify_roman_numerals_grm_fst", "roman_numeral_android.far"),
+        ("roman_ctx", "roman_numeral_context_words", "roman_numeral_contexts.pb"),
+        ("verbalize_far", "verbalize_grm_fst", "verbalize_embedded_android.far"),
+        ("pronounce_far", "compound_pronounce_grm_fst", "en_us_pronounce.far"),
+        ("disambig_pb", "disambiguation_rules", "disambiguation_rules_en_us.pb"),
+        ("rewrite_pb", "rewrite_algo", "regexp_rewrite_embedded.pb"),
+        ("punct_pb", None, "punctuation.pb"),
+        ("var_ovr_pb", "variant_overrides", "variant_overrides_en_us.pb"),
+        ("tn_params_pb", "textnorm_params", "textnorm_params_embedded_en_us.pb"),
+        ("morph", "analyze_morphology_saft_portable_algo", "en_morphology"),
+        ("lettuce_fb", "lettuce_model_resource", "lettuce_model.fb"),
     ]
-    for key, fname in asset_files:
-        fp = pack_dir / fname
+    for key, res_name, fallback in asset_specs:
+        fp = res.get(res_name) if res_name else None
+        if fp is None or not fp.exists():
+            fp = pack_dir / fallback
         if fp.exists():
             blobs.append((key, fp.read_bytes()))
 
