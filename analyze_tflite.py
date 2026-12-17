@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
 """
 analyze_tflite.py - Deep static FlatBuffer inspector, C-portability auditor,
-optional runtime tester, and Phase-2 weights/graph exporter for .tflite models.
+optional runtime tester, Phase-2 weights/graph exporter, and unified C11 mmap
+pack compiler (.vpack) for burdock_valerian_model packs.
 
 Usage:
     python3 analyze_tflite.py burdock_valerian_model.tflite --run-test --export-dir ./out_burdock
-    python3 analyze_tflite.py universal_carrier_pigeon_model.tflite --run-test --export-dir ./out_pigeon
+    python3 analyze_tflite.py googletts/en-us-x-multi/burdock_valerian_model.tflite \
+        --export-dir ./out_burdock --export-pack ./googletts/en-us-x-multi ./en_us.vpack
 """
 
 import argparse
 import importlib
 import inspect
 import json
+import re
+import struct
 import sys
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 
 try:
@@ -141,7 +145,6 @@ def inspect_tflite(model_path: Path, export_dir: Path | None = None, dump_ops: i
     print(f"=== TFLite Static Analysis: {model_path} ({len(raw):,} bytes) ===")
     print(f"Schema module: {schema_name} | Model Version: {model.Version()} | Description: {desc!r}")
 
-    # Metadata
     meta_len = model.MetadataLength() if hasattr(model, "MetadataLength") else 0
     if meta_len:
         print(f"\n[Metadata] ({meta_len} entries)")
@@ -152,9 +155,7 @@ def inspect_tflite(model_path: Path, export_dir: Path | None = None, dump_ops: i
             preview = mbuf[:80].decode("utf-8", errors="replace") if all(32 <= b < 127 or b in (9, 10, 13) for b in mbuf[:80]) else mbuf[:24].hex()
             print(f"  - {mname}: {len(mbuf)} bytes | preview={preview!r}")
 
-    # Operator codes
-    opcodes = []
-    custom_ops = []
+    opcodes, custom_ops = [], []
     for i in range(model.OperatorCodesLength()):
         oc = model.OperatorCodes(i)
         bcode = oc.BuiltinCode() if hasattr(oc, "BuiltinCode") else 0
@@ -172,7 +173,6 @@ def inspect_tflite(model_path: Path, export_dir: Path | None = None, dump_ops: i
     for oc in opcodes:
         print(f"  [{oc['index']:2d}] {oc['name']} (v{oc['version']})")
 
-    # SignatureDefs
     sig_defs = []
     if hasattr(model, "SignatureDefsLength") and model.SignatureDefsLength() > 0:
         print(f"\n[SignatureDefs] ({model.SignatureDefsLength()} signatures)")
@@ -187,20 +187,10 @@ def inspect_tflite(model_path: Path, export_dir: Path | None = None, dump_ops: i
             print(f"      inputs : {ins}")
             print(f"      outputs: {outs}")
 
-    # Export prep
-    weights_fh = None
-    weight_cursor = 0
+    weights_buf = bytearray()
     exported_buffers = {}
-    if export_dir is not None:
-        export_dir.mkdir(parents=True, exist_ok=True)
-        weights_fh = (export_dir / "weights.bin").open("wb")
-
-    # Subgraphs
-    op_hist = Counter()
-    dtypes_used = Counter()
-    dynamic_tensors = []
-    variable_tensors = []
-    subgraphs_json = []
+    op_hist, dtypes_used = Counter(), Counter()
+    dynamic_tensors, variable_tensors, subgraphs_json = [], [], []
     total_const_bytes = 0
 
     for sg_idx in range(model.SubgraphsLength()):
@@ -248,26 +238,19 @@ def inspect_tflite(model_path: Path, export_dir: Path | None = None, dump_ops: i
                 quant = {"scales": scales, "zero_points": zps, "quantized_dimension": qdim}
 
             t_rec = {
-                "index": t_idx,
-                "name": tname,
-                "dtype": dtype,
-                "shape": shape,
-                "shape_signature": shape_sig,
-                "is_variable": is_var,
-                "buffer_index": buf_idx,
-                "const_bytes": len(buf_bytes),
-                "quantization": quant,
+                "index": t_idx, "name": tname, "dtype": dtype, "shape": shape,
+                "shape_signature": shape_sig, "is_variable": is_var,
+                "buffer_index": buf_idx, "const_bytes": len(buf_bytes), "quantization": quant,
             }
 
-            if export_dir is not None and is_const:
+            if is_const:
                 if buf_idx not in exported_buffers:
-                    pad = (-weight_cursor) & 63  # 64-byte alignment for SIMD/mmap
+                    pad = (-len(weights_buf)) & 63
                     if pad:
-                        weights_fh.write(b"\x00" * pad)
-                        weight_cursor += pad
-                    weights_fh.write(buf_bytes)
-                    exported_buffers[buf_idx] = (weight_cursor, len(buf_bytes))
-                    weight_cursor += len(buf_bytes)
+                        weights_buf.extend(b"\x00" * pad)
+                    off = len(weights_buf)
+                    weights_buf.extend(buf_bytes)
+                    exported_buffers[buf_idx] = (off, len(buf_bytes))
                 off, blen = exported_buffers[buf_idx]
                 t_rec["weights_bin_offset"] = off
                 t_rec["weights_bin_size"] = blen
@@ -296,12 +279,8 @@ def inspect_tflite(model_path: Path, export_dir: Path | None = None, dump_ops: i
             bopts = decode_builtin_options(schema_mod, op.BuiltinOptionsType(), op.BuiltinOptions(), opt_names)
             c_opt_len = op.CustomOptionsLength() if hasattr(op, "CustomOptionsLength") else 0
             ops_info.append({
-                "index": op_idx,
-                "op": oc["name"],
-                "inputs": in_ids,
-                "outputs": out_ids,
-                "builtin_options": bopts,
-                "custom_options_bytes": c_opt_len,
+                "index": op_idx, "op": oc["name"], "inputs": in_ids, "outputs": out_ids,
+                "builtin_options": bopts, "custom_options_bytes": c_opt_len,
             })
             if op_idx < dump_ops:
                 in_shapes = [tensors_info[i]["shape"] if i >= 0 else None for i in in_ids]
@@ -309,18 +288,10 @@ def inspect_tflite(model_path: Path, export_dir: Path | None = None, dump_ops: i
                 print(f"    #{op_idx:3d} {oc['name']:28s} in={in_ids}{in_shapes} -> out={out_ids}{out_shapes} opts={bopts}")
 
         subgraphs_json.append({
-            "index": sg_idx,
-            "name": sg_name,
-            "inputs": sg_inputs,
-            "outputs": sg_outputs,
-            "tensors": tensors_info,
-            "operators": ops_info,
+            "index": sg_idx, "name": sg_name, "inputs": sg_inputs, "outputs": sg_outputs,
+            "tensors": tensors_info, "operators": ops_info,
         })
 
-    if weights_fh is not None:
-        weights_fh.close()
-
-    # Phase 2 C-Portability Audit
     control_flow = [op for op in op_hist if op in ("WHILE", "IF", "CALL_ONCE")]
     var_ops = [op for op in op_hist if "VARIABLE" in op or op == "VAR_HANDLE"]
     print("\n=== Phase 2 Pure-C Engine Audit ===")
@@ -332,41 +303,423 @@ def inspect_tflite(model_path: Path, export_dir: Path | None = None, dump_ops: i
     print(f"  Resource/State ops   : {var_ops if var_ops else 'None'} | Variable tensors: {len(variable_tensors)}")
     print(f"  Dynamic shape tensors: {len(dynamic_tensors)} {dynamic_tensors[:6]}")
 
+    graph_doc = {
+        "model_file": str(model_path), "version": int(model.Version()), "description": desc,
+        "signature_defs": sig_defs, "operator_codes": opcodes, "subgraphs": subgraphs_json,
+        "c_audit": {
+            "total_const_bytes": total_const_bytes, "weights_bin_bytes": len(weights_buf),
+            "op_histogram": dict(op_hist), "custom_ops": custom_ops,
+            "control_flow_ops": control_flow, "variable_ops": var_ops,
+            "has_dynamic_shapes": bool(dynamic_tensors),
+        },
+    }
+
     if export_dir is not None:
-        graph_doc = {
-            "model_file": str(model_path),
-            "version": int(model.Version()),
-            "description": desc,
-            "signature_defs": sig_defs,
-            "operator_codes": opcodes,
-            "subgraphs": subgraphs_json,
-            "c_audit": {
-                "total_const_bytes": total_const_bytes,
-                "weights_bin_bytes": weight_cursor,
-                "op_histogram": dict(op_hist),
-                "custom_ops": custom_ops,
-                "control_flow_ops": control_flow,
-                "variable_ops": var_ops,
-                "has_dynamic_shapes": bool(dynamic_tensors),
-            },
-        }
+        export_dir.mkdir(parents=True, exist_ok=True)
+        (export_dir / "weights.bin").write_bytes(weights_buf)
         (export_dir / "graph.json").write_text(json.dumps(graph_doc, indent=2), encoding="utf-8")
-        print(f"\nExported Phase-2 artifacts to {export_dir}/ (graph.json + weights.bin [{weight_cursor:,} bytes])")
+        print(f"\nExported Phase-2 artifacts to {export_dir}/ (graph.json + weights.bin [{len(weights_buf):,} bytes])")
+
+    return graph_doc, bytes(weights_buf)
 
 
 def _fmt_quant(q):
     if not q:
         return "none"
-    s = q["scales"]
-    z = q["zero_points"]
-    s_prev = s[:2] if len(s) > 2 else s
-    z_prev = z[:2] if len(z) > 2 else z
-    return f"scale={s_prev}(n={len(s)}), zp={z_prev}(n={len(z)}), axis={q['quantized_dimension']}"
+    s, z = q["scales"], q["zero_points"]
+    return f"scale={s[:2] if len(s) > 2 else s}(n={len(s)}), zp={z[:2] if len(z) > 2 else z}(n={len(z)}), axis={q['quantized_dimension']}"
+
+
+# ---------------------------------------------------------------------------
+# Unified C11 mmap Pack Compiler (VPACK01)
+# ---------------------------------------------------------------------------
+def _rv(b: bytes, p: int):
+    v = s = 0
+    while p < len(b):
+        x = b[p]; p += 1
+        v |= (x & 0x7F) << s
+        if not (x & 0x80):
+            return v, p
+        s += 7
+    raise ValueError("Truncated varint")
+
+
+def _pb(b: bytes):
+    p, out = 0, []
+    while p < len(b):
+        t, p = _rv(b, p)
+        fn, wt = t >> 3, t & 7
+        if wt == 0: v, p = _rv(b, p)
+        elif wt == 1: v = b[p:p + 8]; p += 8
+        elif wt == 2: n, p = _rv(b, p); v = b[p:p + n]; p += n
+        elif wt == 5: v = b[p:p + 4]; p += 4
+        else: break
+        out.append((fn, wt, v))
+    return out
+
+
+_OP_CODES = {
+    "ADD": 0, "SUB": 1, "MUL": 2, "FULLY_CONNECTED": 3, "GATHER": 4,
+    "CONCATENATION": 5, "TILE": 6, "SUM": 7, "SHAPE": 8, "SPLIT_V": 9,
+    "CUSTOM:UNROLL_BROADCAST_IDX": 10, "CUSTOM:COARSE_CODING": 11,
+    "CUSTOM:FUSED_SEQ_LSTM": 12, "UNIDIRECTIONAL_SEQUENCE_RNN": 13,
+    "CUSTOM:MODIFY_AND_ROUND_DURATIONS": 14, "CUSTOM:DURATIONS_TO_IDX": 15,
+}
+_DT_CODES = {"FLOAT32": 0, "INT32": 1, "INT8": 2, "INT64": 3}
+
+
+def _compile_vpack_graph(graph_doc: dict) -> bytes:
+    sg = graph_doc["subgraphs"][0]
+    ts, ops = sg["tensors"], sg["operators"]
+    ins, outs = sg["inputs"], sg["outputs"]
+    io_pool = []
+    op_recs = bytearray()
+    for op in ops:
+        code = _OP_CODES.get(op["op"])
+        if code is None:
+            raise ValueError(f"Unsupported op for VPACK01: {op['op']}")
+        in_start = len(io_pool)
+        io_pool.extend(op["inputs"])
+        out_start = len(io_pool)
+        io_pool.extend(op["outputs"])
+        bopts = op["builtin_options"]
+        axis = int(bopts.get("Axis", 0))
+        act = int(bopts.get("FusedActivationFunction", 0))
+        kd = 1 if bopts.get("KeepDims", False) else 0
+        aq = 1 if bopts.get("AsymmetricQuantizeInputs", False) else 0
+        op_recs.extend(struct.pack("<IHHiiBB2xII", code, len(op["inputs"]), len(op["outputs"]), axis, act, kd, aq, in_start, out_start))
+
+    t_recs = bytearray()
+    for t in ts:
+        dt = _DT_CODES.get(t["dtype"], 0)
+        shp = list(t["shape"])[:4]
+        ndim = len(shp)
+        shp4 = shp + [0] * (4 - ndim)
+        is_var = 1 if t.get("is_variable") else 0
+        q = t.get("quantization")
+        has_q = 1 if q else 0
+        qscale = float(q["scales"][0]) if q else 0.0
+        woff = int(t.get("weights_bin_offset", 0))
+        wsz = int(t.get("weights_bin_size", 0))
+        t_recs.extend(struct.pack("<iBBBB4iQQf4x", dt, ndim, is_var, has_q, 0, *shp4, woff, wsz, qscale))
+
+    hdr = struct.pack("<4I", len(ts), len(ops), len(ins), len(outs))
+    in_b = struct.pack(f"<{len(ins)}i", *ins)
+    out_b = struct.pack(f"<{len(outs)}i", *outs)
+    pad_io = b"\x00" * ((-(len(in_b) + len(out_b))) & 7)
+    pool_b = struct.pack(f"<{len(io_pool)}i", *io_pool)
+    return hdr + in_b + out_b + pad_io + t_recs + op_recs + pool_b
+
+
+def _compile_vpack_meta(pack_dir: Path, graph_doc: dict) -> bytes:
+    """Pre-compiles all pack config .pb/.textproto metadata into flat C-friendly binary tables."""
+    # 1. Pipeline / audio params / speaker list
+    sr, hop_sec, trim_start, pf_beta, max_v, uv_db, drc_type, mute_sil = 24000, 0.005, 0.015, 0.221581, 7000.0, -6.0, 2, 1
+    def_spk = "hol"
+    resources, speakers = {}, []
+
+    pp = next((p for p in sorted(pack_dir.glob("*.pipeline.pb")) if "backend" not in p.name), None) or (pack_dir / "pipeline.pb")
+    if pp.exists():
+        for fn, wt, val in _pb(pp.read_bytes()):
+            if fn == 1 and wt == 2:
+                d = {k: v.decode("utf-8", "replace") for k, t, v in _pb(val) if t == 2 and k in (1, 2)}
+                sp = next((v for k, t, v in _pb(val) if k == 3 and t == 2), b"")
+                if d.get(2) == "SilenceModificationStream" and sp:
+                    for _ek, et, ev in _pb(sp):
+                        if et == 2:
+                            for mk, mt, mv in _pb(ev):
+                                if mk == 1 and mt == 2:
+                                    op_id = next((rv for rk, rt, rv in _pb(mv) if rk == 1 and rt == 0), 0)
+                                    dur = next((struct.unpack("<f", rv)[0] for rk, rt, rv in _pb(mv) if rk == 2 and rt == 5), trim_start)
+                                    if op_id == 1:
+                                        trim_start = dur
+            elif fn == 3 and wt == 2:
+                rn = next((v.decode("utf-8", "replace") for k, t, v in _pb(val) if k == 1 and t == 2), "")
+                rp = next((v for k, t, v in _pb(val) if k == 3 and t == 2), b"")
+                if rp:
+                    for m in re.finditer(rb"[A-Za-z0-9_.-]+\.(?:pb|bin|fb|far|fst|tflite)|en_morphology", rp):
+                        cand = pack_dir / m.group(0).decode("ascii")
+                        if cand.exists() and rn not in resources:
+                            resources[rn] = cand
+                    if rn == "audio_manipulation_params":
+                        for _ek, et, ev in _pb(rp):
+                            if et == 2:
+                                for ak, at, av in _pb(ev):
+                                    if ak == 5 and at == 0:
+                                        mute_sil = 1 if av else 0
+
+    bpt = pack_dir / "backend_pipeline.textproto"
+    if bpt.exists():
+        txt = bpt.read_text(encoding="utf-8", errors="replace")
+        if md := re.search(r"speaker\s+([A-Za-z0-9_-]+);\s*sample rate\s+(\d+)", txt):
+            def_spk, sr = md.group(1), int(md.group(2))
+        for sm in re.finditer(r"speakers\s*\{(.*?)\}", txt, re.S):
+            blk = sm.group(1)
+            sn, gn, og = re.search(r'speaker:\s*"([^"]+)"', blk), re.search(r'gender:\s*"([^"]+)"', blk), re.search(r"output_gain:\s*([0-9.eE+-]+)", blk)
+            if sn:
+                speakers.append((sn.group(1), 1 if (gn and gn.group(1) == "male") else 0, float(og.group(1)) if og else 1.0))
+
+    fc_p = resources.get("acoustic_frame_config", pack_dir / "burdock_frame_config.pb")
+    if fc_p.exists():
+        for fn, wt, val in _pb(fc_p.read_bytes()):
+            if fn == 1 and wt == 5: hop_sec, = struct.unpack("<f", val)
+            elif fn == 2 and wt == 0: sr = int(val)
+
+    ec_p = resources.get("engine_config") or next(iter(sorted(pack_dir.glob("engine_config_*.pb"))), None)
+    if ec_p and ec_p.exists():
+        for fn, wt, val in _pb(ec_p.read_bytes()):
+            if fn == 5 and wt == 2:
+                for sf, swt, sv in _pb(val):
+                    if sf == 1 and swt == 2:
+                        for vk, vt, vv in _pb(sv):
+                            if vk == 1 and vt == 5: max_v, = struct.unpack("<f", vv)
+                            elif vk == 5 and vt == 5: uv_db, = struct.unpack("<f", vv)
+                            elif vk == 11 and vt == 5: pf_beta, = struct.unpack("<f", vv)
+                            elif vk == 13 and vt == 0: drc_type = int(vv)
+
+    sg = graph_doc["subgraphs"][0]
+    bn = {t["name"]: t["index"] for t in sg["tensors"]}
+    ins, outs = sg["inputs"], sg["outputs"]
+    tmap = [
+        bn.get("Prepare/words/words_start_index:0", ins[0]),
+        bn.get("Prepare/words/words_max_end:0", ins[1]),
+        bn.get("Prepare/syllables/syllables_start_index:0", ins[2]),
+        bn.get("Prepare/syllables/syllables_max_end:0", ins[3]),
+        bn.get("Prepare/phones/phones_start_index:0", ins[4]),
+        bn.get("Prepare/phones/phones_max_end:0", ins[5]),
+        bn.get("Prepare/sentence_linguistics_input_data:0", ins[6]),
+        bn.get("Prepare/word_linguistics_input_data:0", ins[7]),
+        bn.get("Prepare/sentence_embedding_placeholder_data:0", ins[8]),
+        bn.get("Prepare/syllable_linguistics_input_data:0", ins[9]),
+        bn.get("Prepare/phoneme_linguistics_input_data:0", ins[10]),
+        bn.get("Prepare/phoneme_duration_input_data:0", ins[11]),
+        bn.get("Prepare/phoneme_duration_scale_data:0", ins[12]),
+        bn.get("AfterBuild/Select:0", outs[-1]),
+        bn.get("AfterBuild/Select_1:0", 94),
+        95,
+    ]
+    def_spk_idx = next((i for i, s in enumerate(speakers) if s[0] == def_spk), 0)
+
+    # 2. Feature layout from burdock_model.params.pb
+    f1, f2 = [], defaultdict(list)
+    for fn, wt, val in _pb((pack_dir / "burdock_model.params.pb").read_bytes()):
+        if fn == 1 and wt == 2:
+            f1.append({k: v for k, _, v in _pb(val)})
+        elif fn == 2 and wt == 2:
+            fk, ent = None, {}
+            for k, st, sv in _pb(val):
+                if k == 1 and st == 2: fk = tuple((sk, sv2) for sk, _, sv2 in _pb(sv))
+                elif st == 2: ent[k] = sv.decode("utf-8", "replace")
+                elif st == 0: ent[k] = sv
+            f2[fk].append(ent.get(3, ent.get(4)))
+
+    str_pool = bytearray()
+    def add_str(s: str) -> int:
+        off = len(str_pool)
+        str_pool.extend(s.encode("utf-8") + b"\x00")
+        return off
+
+    feat_slots = bytearray()
+    fam_dims = {}
+    for fam in (1, 3, 4, 5):
+        col = 0
+        f1b = defaultdict(list)
+        for d in f1:
+            if d.get(12) == fam and d.get(9, 0) == 0: f1b[d[13]].append(d.get(3, 0))
+        for fid in sorted(f1b):
+            for ctx in sorted(f1b[fid]):
+                feat_slots.extend(struct.pack("<BBHHIi", fam, 0, fid, ctx, col, 0))
+                col += 1
+        f2c = defaultdict(list)
+        for fk, vals in f2.items():
+            kd = dict(fk)
+            if kd.get(12) == fam: f2c[kd[13]].append((kd.get(3, kd.get(2, 0)), vals))
+        for fid in sorted(f2c):
+            for ctx, vals in sorted(f2c[fid], key=lambda x: x[0]):
+                voff = add_str("\x01".join(str(x) for x in vals))
+                feat_slots.extend(struct.pack("<BBHHII", fam, 1, fid, ctx, col, voff))
+                col += len(vals)
+        f1s = defaultdict(list)
+        for d in f1:
+            if d.get(12) == fam and d.get(9, 0) == 1: f1s[d[13]].append(d.get(3, 0))
+        for fid in sorted(f1s):
+            for ctx in sorted(f1s[fid]):
+                feat_slots.extend(struct.pack("<BBHHIi", fam, 2, fid, ctx, col, 0))
+                col += 1
+        fam_dims[fam] = col
+
+    # 3. Phonology bitmasks & phoneme attributes
+    ph_path = resources.get("phonology", pack_dir / "en_us_phonology.pb")
+    phonemes, def_vow = {}, "eI"
+    onsets, codas, ex_on, ex_co = [], [], [], []
+    st_to_nuc, st_ranges_raw = defaultdict(set), []
+    def_prim, prim_st, sec_st, red_st = 1, 101, 102, 100
+    for fn, wt, val in _pb(ph_path.read_bytes()):
+        if fn == 3 and wt == 2:
+            d = {k: (v.decode("utf-8", "replace") if swt == 2 else v) for k, swt, v in _pb(val)}
+            if 1 in d: phonemes[d[1]] = d
+        elif fn == 6 and wt == 2: def_vow = val.decode("utf-8", "replace")
+        elif fn in (7, 8, 9, 10) and wt == 2:
+            sl = [sv.decode("utf-8", "replace").split() for _, _, sv in _pb(val)]
+            (onsets if fn == 7 else codas if fn == 8 else ex_on if fn == 9 else ex_co).append(sl)
+        elif fn == 18 and wt == 2:
+            sid, ns = None, ""
+            for k, _, sv in _pb(val):
+                if k == 1: sid = sv
+                elif k == 2: ns = sv.decode("utf-8", "replace")
+            if sid is not None: st_to_nuc[sid].update(ns.split())
+        elif fn == 22 and wt == 2:
+            st_l, en_l = [], []
+            for k, _, sv in _pb(val):
+                if k == 1: st_l.append(sv.decode("utf-8", "replace"))
+                elif k == 2: en_l.append(sv.decode("utf-8", "replace"))
+            st_ranges_raw.append((st_l, en_l))
+        elif fn == 29: def_prim = val
+        elif fn == 31: prim_st = val
+        elif fn == 35: sec_st = val
+
+    ph_order = ["sil"] + sorted(k for k in phonemes if k != "sil")
+    ph_id_map = {s: i for i, s in enumerate(ph_order)}
+    ph_recs = bytearray()
+    for s in ph_order:
+        d = phonemes.get(s, {})
+        sb = s.encode("utf-8")[:7] + b"\x00" * (8 - min(7, len(s.encode("utf-8"))))
+        flags = (
+            (1 if d.get(10, 0) else 0)
+            | ((1 if d.get(8, d.get(10, 0)) else 0) << 1)
+            | ((1 if d.get(11, 0) else 0) << 2)
+            | ((1 if d.get(7, 0) else 0) << 3)
+            | ((1 if d.get(9, 0) else 0) << 4)
+        )
+        vals = [int(d.get(k, 0)) for k in (2, 4, 6, 5, 3)]
+        ph_recs.extend(struct.pack("<8s6B", sb, flags, *vals))
+
+    def mk_mask(names) -> int:
+        m = 0
+        for nm in names:
+            if nm in ph_id_map:
+                m |= (1 << ph_id_map[nm])
+        return m
+
+    vow_mask = mk_mask([p for p, d in phonemes.items() if d.get(10, 0)])
+    nuc_mask = mk_mask(set().union(*st_to_nuc.values()) if st_to_nuc else [p for p, d in phonemes.items() if d.get(10, 0)])
+    red_mask = mk_mask(st_to_nuc.get(red_st, {"@", "@`"}))
+    unred_mask = mk_mask(st_to_nuc.get(prim_st, set()) | st_to_nuc.get(sec_st, set()))
+
+    cl_recs = bytearray()
+    def pack_clusters(kind: int, clist):
+        for cl in clist:
+            if len(cl) > 4:
+                continue
+            masks = [mk_mask(slot) for slot in cl] + [0] * (4 - len(cl))
+            cl_recs.extend(struct.pack("<BB6x4Q", kind, len(cl), *masks))
+
+    pack_clusters(0, onsets); pack_clusters(1, ex_on)
+    pack_clusters(2, codas); pack_clusters(3, ex_co)
+
+    sr_recs = bytearray()
+    for _st_l, en_l in reversed(st_ranges_raw):
+        for suf in en_l:
+            sr_recs.extend(struct.pack("<II", len(sr_recs) // 8, add_str(suf)))
+
+    spk_recs = bytearray()
+    for sname, gen, ogain in speakers:
+        sb = sname.encode("utf-8")[:15] + b"\x00" * (16 - min(15, len(sname.encode("utf-8"))))
+        spk_recs.extend(struct.pack("<16sB3xf", sb, gen, ogain))
+
+    # Build naturally 8B-aligned C meta header (208 bytes) + sections
+    n_slots = len(feat_slots) // 16
+    n_ph = len(ph_order)
+    n_cl = len(cl_recs) // 40
+    n_sr = len(sr_recs) // 8
+    n_spk = len(speakers)
+    off = 208
+    spk_off = off; off += len(spk_recs)
+    fsl_off = off; off += len(feat_slots)
+    phr_off = off; off += len(ph_recs)
+    pad_cl = (-off) & 7
+    off += pad_cl
+    clr_off = off; off += len(cl_recs)
+    srr_off = off; off += len(sr_recs)
+    str_off = off; off += len(str_pool)
+
+    meta_hdr = struct.pack(
+        "<4QI5f4i16i4i12I4B4x",
+        vow_mask, nuc_mask, red_mask, unred_mask,
+        sr, hop_sec, trim_start, pf_beta, max_v, uv_db,
+        fam_dims[1], fam_dims[3], fam_dims[4], fam_dims[5],
+        *tmap,
+        def_prim, prim_st, sec_st, red_st,
+        n_spk, spk_off, n_slots, fsl_off, n_ph, phr_off,
+        n_cl, clr_off, n_sr, srr_off, len(str_pool), str_off,
+        drc_type, mute_sil, def_spk_idx, ph_id_map.get(def_vow, 0),
+    )
+    assert len(meta_hdr) == 208
+    return meta_hdr + spk_recs + feat_slots + ph_recs + (b"\x00" * pad_cl) + cl_recs + sr_recs + str_pool
+
+
+def export_vpack(pack_dir: Path, out_vpack: Path, graph_doc: dict, weights_bytes: bytes):
+    blobs: list[tuple[str, bytes]] = [
+        ("weights", weights_bytes),
+        ("graph", _compile_vpack_graph(graph_doc)),
+        ("meta", _compile_vpack_meta(pack_dir, graph_doc)),
+    ]
+    asset_files = [
+        ("hlex", "en_us.hlex.bin"),
+        ("hcm", "homographs_model_en_us_embedded.bin"),
+        ("vsm", "variant_selection_model_en_us_embedded.bin"),
+        ("sbm", "sb_model.bin"),
+        ("g2p", "g2p_m3_syls0_stress0_en-US.fst"),
+        ("affixes_far", "affixes_en_us_android.far"),
+        ("affixes_pb", "affixes_params_en_us.pb"),
+        ("mapping_far", "mapping_grammar_en.far"),
+        ("roman_far", "roman_numeral_android.far"),
+        ("roman_ctx", "roman_numeral_contexts.pb"),
+        ("verbalize_far", "verbalize_embedded_android.far"),
+        ("pronounce_far", "en_us_pronounce.far"),
+        ("disambig_pb", "disambiguation_rules_en_us.pb"),
+        ("rewrite_pb", "regexp_rewrite_embedded.pb"),
+        ("punct_pb", "punctuation.pb"),
+        ("var_ovr_pb", "variant_overrides_en_us.pb"),
+        ("tn_params_pb", "textnorm_params_embedded_en_us.pb"),
+        ("morph", "en_morphology"),
+        ("lettuce_fb", "lettuce_model.fb"),
+    ]
+    for key, fname in asset_files:
+        fp = pack_dir / fname
+        if fp.exists():
+            blobs.append((key, fp.read_bytes()))
+
+    hdr_size = 64
+    toc_size = len(blobs) * 48
+    cursor = (hdr_size + toc_size + 63) & ~63
+    toc_buf = bytearray()
+    payload = bytearray(cursor - (hdr_size + toc_size))
+    for name, data in blobs:
+        pad = (-cursor) & 63
+        if pad:
+            payload.extend(b"\x00" * pad)
+            cursor += pad
+        nb = name.encode("utf-8")[:31]
+        toc_buf.extend(struct.pack("<32sQQ", nb + b"\x00" * (32 - len(nb)), cursor, len(data)))
+        payload.extend(data)
+        cursor += len(data)
+
+    pad_end = (-cursor) & 63
+    if pad_end:
+        payload.extend(b"\x00" * pad_end)
+        cursor += pad_end
+
+    meta_entry = next((i for i, (n, _) in enumerate(blobs) if n == "meta"), 0)
+    _, meta_off, meta_sz = struct.unpack_from("<32sQQ", toc_buf, meta_entry * 48)
+    hdr = struct.pack("<8sIIQQQQ16x", b"VPACK01\x00", 1, len(blobs), cursor, hdr_size, meta_off, meta_sz)
+    out_vpack.parent.mkdir(parents=True, exist_ok=True)
+    out_vpack.write_bytes(hdr + toc_buf + payload)
+    print(f"\nExported unified mmap pack: {out_vpack} ({cursor:,} bytes, {len(blobs)} 64B-aligned blobs)")
 
 
 def run_runtime_test(model_path: Path, resize_specs: list[str]):
-    Interpreter = None
-    backend_name = None
+    Interpreter, backend_name = None, None
     for mod_path, cls_name in (
         ("ai_edge_litert.interpreter", "Interpreter"),
         ("tensorflow.lite", "Interpreter"),
@@ -390,39 +743,38 @@ def run_runtime_test(model_path: Path, resize_specs: list[str]):
         interp = Interpreter(model_path=str(model_path))
         for spec in resize_specs:
             idx_str, dims_str = spec.split(":", 1)
-            dims = [int(x) for x in dims_str.split(",")]
-            interp.resize_tensor_input(int(idx_str), dims)
+            interp.resize_tensor_input(int(idx_str), [int(x) for x in dims_str.split(",")])
         interp.allocate_tensors()
     except Exception as e:
         print(f"  [FAILED during load/allocate]: {type(e).__name__}: {e}")
         return
 
-    in_details = interp.get_input_details()
-    out_details = interp.get_output_details()
-    for d in in_details:
-        arr = np.zeros(d["shape"], dtype=d["dtype"])
-        interp.set_tensor(d["index"], arr)
+    for d in interp.get_input_details():
+        interp.set_tensor(d["index"], np.zeros(d["shape"], dtype=d["dtype"]))
         print(f"  Fed zero input [{d['index']}] {d['name']}: shape={d['shape']} dtype={d['dtype']}")
 
     t0 = time.perf_counter()
     interp.invoke()
-    dt_ms = (time.perf_counter() - t0) * 1000.0
-    print(f"  Invoke OK in {dt_ms:.2f} ms")
-    for d in out_details:
+    print(f"  Invoke OK in {(time.perf_counter() - t0) * 1000.0:.2f} ms")
+    for d in interp.get_output_details():
         out = interp.get_tensor(d["index"])
         print(f"  Output [{d['index']}] {d['name']}: shape={out.shape} dtype={out.dtype} min={out.min():.5g} max={out.max():.5g}")
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Analyze a .tflite model and export Phase-2 C artifacts.")
+    ap = argparse.ArgumentParser(description="Analyze a .tflite model and export Phase-2 C artifacts / VPACK01 mmap bundle.")
     ap.add_argument("model", type=Path, help="Path to .tflite model")
     ap.add_argument("--dump-ops", type=int, default=80, help="Max operators per subgraph to print")
     ap.add_argument("--export-dir", type=Path, default=None, help="Export graph.json and 64B-aligned weights.bin")
+    ap.add_argument("--export-pack", nargs=2, metavar=("PACK_DIR", "OUT_VPACK"), default=None,
+                    help="Compile pack dir + model into single 64B-aligned mmap .vpack")
     ap.add_argument("--run-test", action="store_true", help="Run TFLite Interpreter smoke test")
     ap.add_argument("--resize", action="append", default=[], help="Resize input tensor, e.g. --resize 0:1,80,100")
     args = ap.parse_args()
 
-    inspect_tflite(args.model, export_dir=args.export_dir, dump_ops=args.dump_ops)
+    graph_doc, weights_bytes = inspect_tflite(args.model, export_dir=args.export_dir, dump_ops=args.dump_ops)
+    if args.export_pack is not None:
+        export_vpack(Path(args.export_pack[0]), Path(args.export_pack[1]), graph_doc, weights_bytes)
     if args.run_test:
         run_runtime_test(args.model, args.resize)
 

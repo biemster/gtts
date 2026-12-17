@@ -162,13 +162,36 @@ Disassembly of `Vocaine` (`0x6953b0`, `0x692280`, `0x692540`, `0x692790`, `0x68b
 
 ---
 
-## 8. Vendor Components Not Yet Reversed (Next Targets)
+## 8. SAFT Portable Morphology & Rule-Based Disambiguation
 
-1. **Stage C — POS Tagging & Rule-Based Homograph Disambiguation:**
-   - `en_morphology` (`2,753,822 B` SAFT `Memory image`) POS/morphosyntactic tagger (`AnalyzeMorphologySaftPortable`) -> supplies POS tags (`T` / `SYNTAX-TAG`) for `HCM0`, `VSM0`, and non-lexicon words.
-   - `disambiguation_rules_en_us.pb` (`317,058 B`) + `mapping_grammar_en.far` (`863 B`) + `AmbiguityClassifier` non-ML rule matchers (`TextREPatternMatcher`, `POSCategoryMatcher`, `POSTagMatcher`, etc.).
-2. **Stage D — Text Normalization & Verbalizer (Numbers, Dates, Abbreviations, Symbols):**
-   - `regexp_rewrite_embedded.pb` (`5,040 B` full rule execution; unit/month/basic regex rules).
-   - `lettuce_model.fb` (`1,935,664 B`), `lettuce_classify_embedded_us_generated_android.far` (`2,923,593 B`, uses `grm_split_compact_ilabel_lookahead` + `SplitCompactor`), `verbalize_embedded_android.far` (`2,342,559 B`), `roman_numeral_android.far` (`5,112 B`), `en_us_pronounce.far` (`5,040 B`). *(Note: `universal_carrier_pigeon_model.tflite` is only for foreign/loanword transliteration.)*
-3. **Unified Phase 1+2 Port (Next Session):**
-   - Zero-dependency static C11 engine (`musl` / `zig cc`) with NEON/AVX2 SIMD for `amd64` and `aarch64`, validated directly against `gtts.py`.
+- **`en_morphology` (`2,753,822 B` — `nlp_saft::mobile::SimpleMorphTagger`):**
+  - **SAFT `MemoryImage` Format:**
+    - `0x00..0x19`: signature `"Memory image $5%1#o3-1x32"` (`25 B`)
+    - `0x19..0x40`: `uint32(len)` + `MemoryImageHeader` (`alignment=16`, blob sizes `[1400, 2745658, 6574]`)
+    - `0x40..0xa2`: `uint32(len)` + `DataStoreProto` mapping `in-mem-model::morph-label-set`, `in-mem-model::morpher-network`, and `TASK-SPEC-#@`
+    - 16-byte `'-'`-padded aligned blobs:
+      - Blob 0 (`0xb0..0x628`): `MorphologyLabelSet` containing **53 `(POS, fPOS)` tags** (`NOUN/NN`, `NOUN/NNP`, `VERB/VB`, `VERB/VBZ`, `DET/DT`, ...).
+      - Blob 1 (`0x630..0x29eb6a`): `EmbeddingNetworkProto` with **7 quantized embedding tables** (`(uint8 - 128) * bfloat16_scale`: `bigrams[501×24]`, `cap[6×4]`, `hashed-words32[10000×8]`, `other-mobile[5×4]`, `quadgrams-4k[4001×24]`, `trigrams-2k[2001×24]`, `word-chars[256×4]`) $\rightarrow$ `1172`-dim concat $\rightarrow$ `float32` MLP (`1172 -> 384 [ReLU] -> 384 [ReLU] -> 53`).
+      - Blob 2 (`0x29eb70..0x2a051e`): `TaskSpec` (`proto2` groups) specifying offsets, feature extractors, and `Hash32` (`MurmurHash2-32`, `@0x78e730`; `seed=0xbeef` for `^...$` char n-grams, `WordHash32`, and `WordChar`; `ConcatEmbeddings` sums unweighted `FeatureVector` lookups and `Capitalization` encodes `0=lower, 1=upper, 2=cap(idx>0), 3=cap(idx==0), 4=non-alpha, 5=<OUTSIDE>`).
+  - Live fingerprint probing of `HCM0` and `VSM0` confirmed both MaxEnt models consume SAFT's fine-grained **`fPOS`** tags (`T:NN`, `SYNTAX-TAG:VBZ`, etc.).
+- **`disambiguation_rules_en_us.pb` (`317,058 B`, `4,158` rules) & `mapping_grammar_en.far` (`863 B`):**
+  - `DisambiguationRule` fields verified from `_InternalSerialize`/`Clear()`: `f1` keys, `f2` resolution extension (`sub_f1` grammar tag e.g. `LSEQ` or `sub_f2` canonical word ID), `f4` default flag, `f5` subphrases, `f6` next word, `f7` prev word, `f8` adj word, `f9` next semclass, `f10` prev semclass, `f13`/`f14` sentence boundaries, `f16` case-sensitive spelling, `f17`/`f18` adjacent proper nouns, `f19` SAFT `POS` category, `f20`/`f21` geo lat-lng/S2 cells (excluded for non-geo offline synthesis), `f25`/`f26` utterance regexes (`TextREPatternMatcher`), `f27` proper noun flag, `f29` SAFT `fPOS` tag.
+  - Evaluated ahead of `HCM0` (`MLMatcher`) and `DefaultMatcher`; rules resolving to `LSEQ` invoke `mapping_grammar_en.far` (`[LSEQ]` `SplitCompactorFst`) to spell tokens letter-by-letter.
+
+---
+
+## 9. Text Normalization, Lettuce & Verbalizer + Pack Data Split
+
+- **`regexp_rewrite_embedded.pb` (`5,040 B`):** `f2` named maps (`write_units_sing`, `write_units_plu`, `month_abbreviations`, `roman_numeral_expansions`), `f3` helpers (`drop_periods`), and `f4` protected-span exclusion patterns (`f4.f1`) + `69` ordered context `(left, match, right, repl|map)` rules (`f4.f2`).
+- **`roman_numeral_android.far` (`5,112 B`) & `roman_numeral_contexts.pb` (`9,114 B`):** `ROMAN_NUMERAL` `SplitCompactorFst` (`I..MMMCMXCIX -> 1..3999`) paired with contextual cardinal/ordinal rules (`King`/`Pope` $\rightarrow$ ordinal, `Chapter`/`Part`/`World War` $\rightarrow$ cardinal).
+- **`lettuce_model.fb` (`1,935,664 B`) & `lettuce_classify_embedded_us_generated_android.far` (`2,923,593 B`):**
+  - `lettuce_model.fb` (`LettuceModelData`): `t0[0]` `EliasFanoDecoder` (`313,286` fingerprints) + `t0[2]` `float32[313,286]` `WeightsTable` + `t1` nested FlatBuffer of `49` `FeatureExtractorConfig`s.
+  - `lettuce_classify_*.far`: `102` `grm_split_compact_ilabel_lookahead` FSTs wrapping an inner `SplitCompactorFst` (`4 B` header + `0x7eb2fdd6`) + `CompressedLabelReachableData` (`ShrunkArray`) tail.
+- **`verbalize_embedded_android.far` (`2,342,559 B`) & `en_verbalize_spec.pb` (`3,984 B`):** `[ALL]` (`339,904` states, `593,287` arcs) + `DECIMAL_ZERO` / `RATIO` / `SPELLABLE` verbalizer FSTs emitting spoken word & canonical letter tokens (`o_letter`, `a_determiner`), configured by `textnorm_params_embedded_en_us.pb`.
+- **Declarative Pack Data Split (`PackConfig`):** `gtts.py` reads all speaker genders/gains (`VoiceParams` in `*.pipeline.pb`/`backend_pipeline.textproto`), `TRIM_START` (`SilenceModificationStream`), frame/DSP params (`burdock_frame_config.pb`, `engine_config_*.pb`), tensor IDs (`chive_model_fused.pb` + `graph.json`), and linguistic feature column layouts (`burdock_model.params.pb`) dynamically from the pack—ready for the unified C11 `mmap` binary format.
+
+---
+
+## 10. Next Target: Static C11 Port
+
+- Pack compiler exporting voice pack assets (`en_us.hlex.bin`, `en_morphology`, `.pb`, `.far`, `.fst`, `weights.bin`, `graph.json`) into a single aligned `mmap`-able binary pack, paired with a zero-dependency C11 engine (NEON/AVX2 SIMD) validated against `gtts.py`.
