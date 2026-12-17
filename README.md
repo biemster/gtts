@@ -1,19 +1,23 @@
 # Standalone Embedded Burdock TTS (`gtts.c` + `gtts.py`)
 
-A zero-dependency C11 engine (`gtts.c`, static `musl` with AVX2+FMA / NEON SIMD) and pure-Python/NumPy reference implementation (`gtts.py`) for Google's embedded `en-us-x-multi` (`en_us_x_embedded_valerian_vocoded`) voice pack.
+A zero-dependency C11 engine (`gtts.c`, static `musl` with AVX2+FMA / NEON SIMD) and pure-Python/NumPy reference implementation (`gtts.py`) for Google's embedded Burdock/Valerian voice packs (`en-us-x-multi`, `nl-nl-x-multi`, and compatible 16-op / 20-op packs).
 
 ## C11 Engine Build & Usage
 
 ```bash
-# 1. Compile voice pack + TFLite model into single 64B-aligned mmap bundle
+# 1. Compile voice pack + TFLite model into a single 64B-aligned mmap bundle
 ./analyze_tflite.py googletts/en-us-x-multi/burdock_valerian_model.tflite \
   --export-pack ./googletts/en-us-x-multi ./en_us.vpack
+
+./analyze_tflite.py googletts/nl-nl-x-multi/burdock_valerian_model.tflite \
+  --export-dir ./out_nl --export-pack ./googletts/nl-nl-x-multi ./nl_nl.vpack
 
 # 2. Build zero-dependency native C11 binary (or LDFLAGS="-static" with musl)
 make
 
-# 3. Synthesize to WAV or stream FLOAT_LE 24 kHz mono PCM to ALSA
+# 3. Synthesize English or Dutch to WAV / ALSA FLOAT_LE 24 kHz mono PCM
 ./gtts en_us.vpack --text 'Dr. Smith paid $12.50 on 12/16/2026 at 4:09 pm for 3/4 kg of coffee in Chapter IV! Will he house the 23 guests?' --out c_out.wav
+./gtts nl_nl.vpack --text 'Hallo wereld! Hoe gaat het met de koffie op 16-12-2026 om 16:09 voor €12,50?' --out c_nl.wav
 ./gtts en_us.vpack --text 'Hello world' --speaker tpd --stdout | aplay -r24000 -fFLOAT_LE -c1
 ```
 
@@ -40,13 +44,13 @@ For full model internals and binary schemas, see [`architecture.md`](architectur
 ```bash
 # End-to-end Stage D + Stage C + Stage A/B synthesis with full frontend trace
 ./gtts.py en-us-x-multi out_burdock \
-  --text "Dr. Smith paid $12.50 on 12/16/2026 at 4:09 pm for 3/4 kg of coffee in Chapter IV! Will he house the 23 guests?" \
+  --text 'Dr. Smith paid $12.50 on 12/16/2026 at 4:09 pm for 3/4 kg of coffee in Chapter IV! Will he house the 23 guests?' \
   --debug-frontend \
   --out test_cd.wav
 
 # Stream raw FLOAT_LE 24 kHz mono PCM to ALSA
 ./gtts.py en-us-x-multi out_burdock \
-  --text "the quick brown fox jumps over a lazy dog while reading several technical documents" \
+  --text 'the quick brown fox jumps over a lazy dog while reading several technical documents' \
   --speaker tpd \
   --stdout | aplay -r24000 -fFLOAT_LE -c1
 

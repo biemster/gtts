@@ -84,7 +84,16 @@ static char *xstrdup_n(const char *s, size_t n) {
 }
 static char *xstrdup_lower_n(const char *s, size_t n) {
     char *p = xstrdup_n(s, n);
-    for (size_t i = 0; i < n; i++) p[i] = (char)tolower((unsigned char)p[i]);
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)p[i];
+        if (c == 0xC3 && i + 1 < n) {
+            unsigned char c1 = (unsigned char)p[i + 1];
+            if ((c1 >= 0x80 && c1 <= 0x96) || (c1 >= 0x98 && c1 <= 0x9E)) p[i + 1] = (char)(c1 + 0x20);
+            i++;
+        } else if (c < 0x80) {
+            p[i] = (char)tolower(c);
+        }
+    }
     return p;
 }
 
@@ -134,7 +143,8 @@ typedef struct {
     uint32_t n_spk, spk_off, n_slots, fsl_off;
     uint32_t n_ph, phr_off, n_cl, clr_off;
     uint32_t n_sr, srr_off, str_sz, str_off;
-    uint8_t drc_type, mute_sil, def_spk_idx, def_vow_id, pad[4];
+    uint8_t drc_type, mute_sil, def_spk_idx, def_vow_id;
+    char lang[4];
 } VpackMetaHdr;
 
 typedef struct { char name[16]; uint8_t gender, pad[3]; float output_gain; } VpackSpeaker;
@@ -948,7 +958,7 @@ typedef struct {
     const uint8_t *entries_data;
     EliasFano ef_offsets;
     ShrunkArray word_to_pron;
-    char syms[64][8];
+    char syms[128][8];
     uint32_t n_syms;
     char **labels;
     uint32_t n_labels;
@@ -973,7 +983,7 @@ static void hamlex_init(Hamlex *hx, BlobView bv) {
     const uint8_t *sb = fb_uoff(stbl, fb_slot(stbl, 1, NULL)) + 4;
     uint32_t n_so = rd_u32(so);
     hx->n_syms = n_so - 1;
-    for (uint32_t i = 0; i < hx->n_syms && i < 64; i++) {
+    for (uint32_t i = 0; i < hx->n_syms && i < 128; i++) {
         uint16_t s0 = rd_u16(so + 4 + i * 2), s1 = rd_u16(so + 4 + (i + 1) * 2);
         size_t l = (s1 - s0) < 7 ? (size_t)(s1 - s0) : 7;
         memcpy(hx->syms[i], sb + s0, l); hx->syms[i][l] = '\0';
@@ -1468,6 +1478,7 @@ static char *re2_to_ere(const char *pat, int *icase_out, int *grp_map_pos, int *
         }
         if (strncmp(p, "[[:upper:]]", 11) == 0) { memcpy(out + len, "[A-Z]", 5); len += 5; p += 11; continue; }
         if (strncmp(p, "[[:lower:]]", 11) == 0) { memcpy(out + len, "[a-z]", 5); len += 5; p += 11; continue; }
+        if (strncmp(p, "[[:word:]]", 10) == 0) { memcpy(out + len, "[A-Za-z0-9_]", 12); len += 12; p += 10; continue; }
         if (strncmp(p, "[[:punct:]]", 11) == 0) {
             const char *rep = "[!\"#$%&'()*+,\\-./:;<=>?@[\\]^_`{|}~]";
             size_t rl = strlen(rep); memcpy(out + len, rep, rl); len += rl; p += 11; continue;
@@ -1632,8 +1643,10 @@ static const char *disambig_resolve(const Disambiguator *da, HomographModel *hcm
     if (nc > 0) {
         const char *pw = idx > 0 ? ltoks[idx - 1] : "", *nw = idx + 1 < nt ? ltoks[idx + 1] : "";
         const char *ps = idx > 0 ? sems[idx - 1] : "", *ns = idx + 1 < nt ? sems[idx + 1] : "";
-        int pnnp = idx > 0 && (!strcmp(fpos[idx - 1], "NNP") || !strcmp(fpos[idx - 1], "NNPS"));
-        int nnnp = idx + 1 < nt && (!strcmp(fpos[idx + 1], "NNP") || !strcmp(fpos[idx + 1], "NNPS"));
+        const char *fp_cur = (fpos && fpos[idx]) ? fpos[idx] : "NN";
+        const char *pc_cur = (pos_c && pos_c[idx]) ? pos_c[idx] : "X";
+        int pnnp = idx > 0 && fpos && fpos[idx - 1] && (!strcmp(fpos[idx - 1], "NNP") || !strcmp(fpos[idx - 1], "NNPS"));
+        int nnnp = idx + 1 < nt && fpos && fpos[idx + 1] && (!strcmp(fpos[idx + 1], "NNP") || !strcmp(fpos[idx + 1], "NNPS"));
         size_t ulen = 0;
         for (int i = 0; i < nt; i++) ulen += strlen(rtoks[i]) + 2;
         char *ul = xmalloc(ulen + 1), *ur = xmalloc(ulen + 1);
@@ -1652,13 +1665,13 @@ static const char *disambig_resolve(const Disambiguator *da, HomographModel *hcm
         for (int i = 0; i < nc; i++) if ((cands[i]->sent_init && idx == 0) || (cands[i]->sent_final && idx == nt - 1)) D_RET(cands[i]);
         for (int i = 0; i < nc; i++) if ((cands[i]->prev_nnp && pnnp) || (cands[i]->next_nnp && nnnp)) D_RET(cands[i]);
         for (int i = 0; i < nc; i++) if (str_in_arr(rtoks[idx], cands[i]->case_nm, cands[i]->n_cn)) D_RET(cands[i]);
-        for (int i = 0; i < nc; i++) if (str_in_arr(pos_c[idx], cands[i]->pos_cat, cands[i]->n_pc)) D_RET(cands[i]);
-        for (int i = 0; i < nc; i++) if (str_in_arr(fpos[idx], cands[i]->pos_tag, cands[i]->n_pt)) D_RET(cands[i]);
+        for (int i = 0; i < nc; i++) if (str_in_arr(pc_cur, cands[i]->pos_cat, cands[i]->n_pc)) D_RET(cands[i]);
+        for (int i = 0; i < nc; i++) if (str_in_arr(fp_cur, cands[i]->pos_tag, cands[i]->n_pt)) D_RET(cands[i]);
         for (int i = 0; i < nc; i++) {
             for (int r = 0; r < cands[i]->n_rn; r++) if (disambig_match_re(cands[i]->re_nm[r], ul, key)) D_RET(cands[i]);
             for (int r = 0; r < cands[i]->n_rs; r++) if (disambig_match_re(cands[i]->re_sm[r], ur, rtoks[idx])) D_RET(cands[i]);
         }
-        for (int i = 0; i < nc; i++) if (cands[i]->is_nnp && (!strcmp(fpos[idx], "NNP") || !strcmp(fpos[idx], "NNPS"))) D_RET(cands[i]);
+        for (int i = 0; i < nc; i++) if (cands[i]->is_nnp && (!strcmp(fp_cur, "NNP") || !strcmp(fp_cur, "NNPS"))) D_RET(cands[i]);
         free(ul); free(ur);
         #undef D_RET
     }
@@ -1680,6 +1693,7 @@ typedef struct {
     int n_maps;
 } Rewriter;
 
+static void rewriter_add_pb(Rewriter *rw, BlobView rw_bv);
 static void rewriter_init(Rewriter *rw, BlobView punct_bv, BlobView rw_bv) {
     memset(rw, 0, sizeof(*rw));
     if (punct_bv.data) {
@@ -1699,6 +1713,9 @@ static void rewriter_init(Rewriter *rw, BlobView punct_bv, BlobView rw_bv) {
             }
         }
     }
+    rewriter_add_pb(rw, rw_bv);
+}
+static void rewriter_add_pb(Rewriter *rw, BlobView rw_bv) {
     if (!rw_bv.data) return;
     PbIter it = {rw_bv.data, rw_bv.size, 0}; PbField f;
     while (pb_next(&it, &f)) {
@@ -1877,6 +1894,9 @@ static const char *TENS[10] = {"","","twenty","thirty","forty","fifty","sixty","
 static const char *ORD1[20] = {"zeroth","first","second","third","fourth","fifth","sixth","seventh","eighth","ninth","tenth","eleventh","twelfth","thirteenth","fourteenth","fifteenth","sixteenth","seventeenth","eighteenth","nineteenth"};
 static const char *ORDT[10] = {"","","twentieth","thirtieth","fortieth","fiftieth","sixtieth","seventieth","eightieth","ninetieth"};
 static const char *MONTHS[13] = {"","january","february","march","april","may","june","july","august","september","october","november","december"};
+static const char *ONES_NL[20] = {"nul","een","twee","drie","vier","vijf","zes","zeven","acht","negen","tien","elf","twaalf","dertien","veertien","vijftien","zestien","zeventien","achttien","negentien"};
+static const char *TENS_NL[10] = {"","","twintig","dertig","veertig","vijftig","zestig","zeventig","tachtig","negentig"};
+static const char *MONTHS_NL[13] = {"","januari","februari","maart","april","mei","juni","juli","augustus","september","oktober","november","december"};
 
 static void push_w(NormTok *nt, int *cap, int *nw, const char *w) {
     if (*nw == *cap) { *cap = *cap ? *cap * 2 : 8; nt->words = xrealloc(nt->words, (size_t)*cap * sizeof(char *)); }
@@ -1909,6 +1929,55 @@ static void emit_year(int y, NormTok *nt, int *cap, int *nw) {
         else emit_int(lo, nt, cap, nw);
     } else emit_int(y, nt, cap, nw);
 }
+static void emit_int_nl(long long n, NormTok *nt, int *cap, int *nw) {
+    if (n < 0) { push_w(nt, cap, nw, "min"); emit_int_nl(-n, nt, cap, nw); return; }
+    if (n == 1) { push_w(nt, cap, nw, "een_number"); return; }
+    if (n < 20) { push_w(nt, cap, nw, ONES_NL[n]); return; }
+    if (n < 100) {
+        long long q = n / 10, r = n % 10;
+        if (r == 0) push_w(nt, cap, nw, TENS_NL[q]);
+        else {
+            char b[64];
+            snprintf(b, sizeof(b), "%s%s%s", ONES_NL[r], (r == 2 || r == 3) ? "\xc3\xabn" : "en", TENS_NL[q]);
+            push_w(nt, cap, nw, b);
+        }
+        return;
+    }
+    if (n < 1000) {
+        if (n / 100 == 1) push_w(nt, cap, nw, "honderd");
+        else { push_w(nt, cap, nw, ONES_NL[n / 100]); push_w(nt, cap, nw, "honderd"); }
+        if (n % 100) emit_int_nl(n % 100, nt, cap, nw);
+        return;
+    }
+    static const long long sv[4] = {1000000000000LL, 1000000000LL, 1000000LL, 1000LL};
+    static const char *sn[4] = {"biljoen", "miljard", "miljoen", "duizend"};
+    for (int i = 0; i < 4; i++) if (n >= sv[i]) {
+        if (!(sv[i] == 1000 && n / sv[i] == 1)) emit_int_nl(n / sv[i], nt, cap, nw);
+        push_w(nt, cap, nw, sn[i]);
+        if (n % sv[i]) emit_int_nl(n % sv[i], nt, cap, nw);
+        return;
+    }
+}
+static void emit_ord_nl(long long n, NormTok *nt, int *cap, int *nw) {
+    if (n == 0) { push_w(nt, cap, nw, "nulde"); return; }
+    if (n == 1) { push_w(nt, cap, nw, "eerste"); return; }
+    if (n == 2) { push_w(nt, cap, nw, "tweede"); return; }
+    if (n == 3) { push_w(nt, cap, nw, "derde"); return; }
+    if (n == 8) { push_w(nt, cap, nw, "achtste"); return; }
+    int prev = *nw; emit_int_nl(n, nt, cap, nw);
+    if (*nw > prev) {
+        char *w = nt->words[*nw - 1];
+        const char *base = strcmp(w, "een_number") == 0 ? "een" : w;
+        char b[96]; snprintf(b, sizeof(b), "%s%s", base, (n % 100) < 20 ? "de" : "ste");
+        free(w); nt->words[*nw - 1] = xstrdup_n(b, strlen(b));
+    }
+}
+static void emit_year_nl(int y, NormTok *nt, int *cap, int *nw) {
+    if (y >= 1100 && y <= 1999) {
+        emit_int_nl(y / 100, nt, cap, nw); push_w(nt, cap, nw, "honderd");
+        if (y % 100) emit_int_nl(y % 100, nt, cap, nw);
+    } else emit_int_nl(y, nt, cap, nw);
+}
 static void emit_digits(const char *s, int zero_oh, NormTok *nt, int *cap, int *nw) {
     for (; *s; s++) {
         if (*s == '0') push_w(nt, cap, nw, zero_oh ? "o_letter" : "zero");
@@ -1916,23 +1985,35 @@ static void emit_digits(const char *s, int zero_oh, NormTok *nt, int *cap, int *
         else if (isalpha((unsigned char)*s)) { char b[16]; snprintf(b, sizeof(b), "%c_letter", tolower((unsigned char)*s)); push_w(nt, cap, nw, b); }
     }
 }
-static int match_unit(const char *s, const char **sg, const char **pl, size_t *ulen) {
-    static const struct { const char *u, *sg, *pl; } UT[] = {
-        {"km/h","kilometer per hour","kilometers per hour"},{"khz","kilohertz","kilohertz"},{"mhz","megahertz","megahertz"},
-        {"ghz","gigahertz","gigahertz"},{"hz","hertz","hertz"},{"kg","kilogram","kilograms"},{"mg","milligram","milligrams"},
-        {"km","kilometer","kilometers"},{"cm","centimeter","centimeters"},{"mm","millimeter","millimeters"},{"mi","mile","miles"},
-        {"yd","yard","yards"},{"ft","foot","feet"},{"in","inch","inches"},{"lbs","pound","pounds"},{"lb","pound","pounds"},
-        {"oz","ounce","ounces"},{"ml","milliliter","milliliters"},{"mph","mile per hour","miles per hour"},
-        {"kb","kilobyte","kilobytes"},{"mb","megabyte","megabytes"},{"gb","gigabyte","gigabytes"},{"tb","terabyte","terabytes"},
-        {"ms","millisecond","milliseconds"},{"sec","second","seconds"},{"min","minute","minutes"},{"hrs","hour","hours"},{"hr","hour","hours"},
-        {"\xc2\xb0""f","degree fahrenheit","degrees fahrenheit"},{"\xc2\xb0""c","degree celsius","degrees celsius"},{"\xc2\xb0","degree","degrees"},
-        {"%","percent","percent"},{"g","gram","grams"},{"m","meter","meters"},{"l","liter","liters"},{"s","second","seconds"}
+static int match_unit(const char *s, int is_nl, const char **sg, const char **pl, size_t *ulen) {
+    static const struct { const char *u, *sg, *pl, *nsg, *npl; } UT[] = {
+        {"km/h","kilometer per hour","kilometers per hour","kilometer per uur","kilometer per uur"},
+        {"km/u","kilometer per hour","kilometers per hour","kilometer per uur","kilometer per uur"},
+        {"khz","kilohertz","kilohertz","kilohertz","kilohertz"},{"mhz","megahertz","megahertz","megahertz","megahertz"},
+        {"ghz","gigahertz","gigahertz","gigahertz","gigahertz"},{"hz","hertz","hertz","hertz","hertz"},
+        {"kg","kilogram","kilograms","kilogram","kilogram"},{"mg","milligram","milligrams","milligram","milligram"},
+        {"km","kilometer","kilometers","kilometer","kilometer"},{"cm","centimeter","centimeters","centimeter","centimeter"},
+        {"mm","millimeter","millimeters","millimeter","millimeter"},{"mi","mile","miles","mijl","mijl"},
+        {"yd","yard","yards","yard","yard"},{"ft","foot","feet","voet","voet"},{"in","inch","inches","inch","inch"},
+        {"lbs","pound","pounds","pond","pond"},{"lb","pound","pounds","pond","pond"},
+        {"oz","ounce","ounces","ons","ons"},{"ml","milliliter","milliliters","milliliter","milliliter"},
+        {"mph","mile per hour","miles per hour","mijl per uur","mijl per uur"},
+        {"kb","kilobyte","kilobytes","kilobyte","kilobyte"},{"mb","megabyte","megabytes","megabyte","megabyte"},
+        {"gb","gigabyte","gigabytes","gigabyte","gigabyte"},{"tb","terabyte","terabytes","terabyte","terabyte"},
+        {"ms","millisecond","milliseconds","milliseconde","milliseconden"},
+        {"sec","second","seconds","seconde","seconden"},{"min","minute","minutes","minuut","minuten"},
+        {"hrs","hour","hours","uur","uur"},{"hr","hour","hours","uur","uur"},{"uur","hour","hours","uur","uur"},
+        {"\xc2\xb0""f","degree fahrenheit","degrees fahrenheit","graad fahrenheit","graden fahrenheit"},
+        {"\xc2\xb0""c","degree celsius","degrees celsius","graad celsius","graden celsius"},
+        {"\xc2\xb0","degree","degrees","graad","graden"},{"%","percent","percent","procent","procent"},
+        {"g","gram","grams","gram","gram"},{"m","meter","meters","meter","meter"},
+        {"l","liter","liters","liter","liter"},{"s","second","seconds","seconde","seconden"}
     };
     for (size_t i = 0; i < sizeof(UT)/sizeof(UT[0]); i++) {
         size_t l = strlen(UT[i].u);
         int match = 1;
         for (size_t k = 0; k < l; k++) if (tolower((unsigned char)s[k]) != (unsigned char)UT[i].u[k]) { match = 0; break; }
-        if (match && !isalpha((unsigned char)s[l])) { *sg = UT[i].sg; *pl = UT[i].pl; *ulen = l; return 1; }
+        if (match && !isalpha((unsigned char)s[l])) { *sg = is_nl ? UT[i].nsg : UT[i].sg; *pl = is_nl ? UT[i].npl : UT[i].pl; *ulen = l; return 1; }
     }
     return 0;
 }
@@ -1943,7 +2024,12 @@ static long long parse_num_commas(const char *s, size_t n) {
     return neg ? -v : v;
 }
 
-static int semiotic_normalize(const Rewriter *rw, const RomanCtx *rc, const char *text, NormTok **out_toks) {
+static inline int utf8_latin2_alpha(const char *p) {
+    unsigned char b0 = (unsigned char)p[0], b1 = (unsigned char)p[1];
+    return (b0 >= 0xC3 && b0 <= 0xCB && b1 >= 0x80);
+}
+static int semiotic_normalize(const Rewriter *rw, const RomanCtx *rc, const char *lang, const char *text, NormTok **out_toks) {
+    int is_nl = (strncmp(lang, "nl", 2) == 0);
     char *rw_txt = rewriter_apply(rw, text);
     int cap = 64, nt = 0;
     NormTok *arr = xcalloc((size_t)cap, sizeof(NormTok));
@@ -1964,26 +2050,31 @@ static int semiotic_normalize(const Rewriter *rw, const RomanCtx *rc, const char
         if (!*p) break;
         /* Money */
         if (*p == '$' || strncmp(p, "US$", 3) == 0 || strncmp(p, "\xe2\x82\xac", 3) == 0 || strncmp(p, "\xc2\xa3", 2) == 0 || strncmp(p, "\xc2\xa5", 2) == 0) {
-            const char *sgu = "dollar", *plu = "dollars", *sgc = "cent", *plc = "cents";
-            if (strncmp(p, "\xe2\x82\xac", 3) == 0) { sgu="euro"; plu="euros"; p += 3; }
-            else if (strncmp(p, "\xc2\xa3", 2) == 0) { sgu="pound"; plu="pounds"; sgc="penny"; plc="pence"; p += 2; }
+            const char *sgu = "dollar", *plu = is_nl ? "dollar" : "dollars", *sgc = "cent", *plc = is_nl ? "cent" : "cents";
+            if (strncmp(p, "\xe2\x82\xac", 3) == 0) { sgu="euro"; plu=is_nl?"euro":"euros"; p += 3; }
+            else if (strncmp(p, "\xc2\xa3", 2) == 0) { sgu=is_nl?"pond":"pound"; plu=is_nl?"pond":"pounds"; sgc="penny"; plc="pence"; p += 2; }
             else if (strncmp(p, "\xc2\xa5", 2) == 0) { sgu="yen"; plu="yen"; p += 2; }
             else if (strncmp(p, "US$", 3) == 0) p += 3;
             else p += 1;
             while (*p == ' ') p++;
             if (isdigit((unsigned char)*p)) {
                 const char *ip = p;
-                while (isdigit((unsigned char)*p) || (*p == ',' && isdigit((unsigned char)p[1]))) p++;
+                while (isdigit((unsigned char)*p) || (((*p == ',' && !is_nl) || (*p == '.' && is_nl)) && isdigit((unsigned char)p[1]) && isdigit((unsigned char)p[2]) && isdigit((unsigned char)p[3]))) p++;
                 long long dv = parse_num_commas(ip, (size_t)(p - ip));
                 long long cv = -1;
-                if (*p == '.' && isdigit((unsigned char)p[1])) {
+                if ((*p == '.' || (is_nl && *p == ',')) && isdigit((unsigned char)p[1])) {
                     p++; int d0 = p[0] - '0', d1 = isdigit((unsigned char)p[1]) ? (p[1] - '0') : 0;
                     cv = d0 * 10 + d1;
                     while (isdigit((unsigned char)*p)) p++;
                 }
                 NormTok _nt = {NULL, xstrdup_n("money", 5), NULL}; int _c = 0, _n = 0;
-                if (dv > 0 || cv <= 0) { emit_int(dv, &_nt, &_c, &_n); push_w(&_nt, &_c, &_n, dv == 1 ? sgu : plu); }
-                if (cv > 0) { if (dv > 0) push_w(&_nt, &_c, &_n, "and"); emit_int(cv, &_nt, &_c, &_n); push_w(&_nt, &_c, &_n, cv == 1 ? sgc : plc); }
+                if (is_nl) {
+                    if (dv > 0 || cv <= 0) { emit_int_nl(dv, &_nt, &_c, &_n); push_w(&_nt, &_c, &_n, dv == 1 ? sgu : plu); }
+                    if (cv > 0) { if (dv > 0) push_w(&_nt, &_c, &_n, "en"); emit_int_nl(cv, &_nt, &_c, &_n); push_w(&_nt, &_c, &_n, cv == 1 ? sgc : plc); }
+                } else {
+                    if (dv > 0 || cv <= 0) { emit_int(dv, &_nt, &_c, &_n); push_w(&_nt, &_c, &_n, dv == 1 ? sgu : plu); }
+                    if (cv > 0) { if (dv > 0) push_w(&_nt, &_c, &_n, "and"); emit_int(cv, &_nt, &_c, &_n); push_w(&_nt, &_c, &_n, cv == 1 ? sgc : plc); }
+                }
                 for (int k = 0; k < _n; k++) {
                     if (nt == cap) { cap *= 2; arr = xrealloc(arr, (size_t)cap * sizeof(NormTok)); }
                     arr[nt].words = xmalloc(sizeof(char *)); arr[nt].words[0] = _nt.words[k];
@@ -1992,17 +2083,32 @@ static int semiotic_normalize(const Rewriter *rw, const RomanCtx *rc, const char
                 free(_nt.words); free(_nt.sem); continue;
             }
         }
-        /* Date MM/DD/YYYY or YYYY-MM-DD */
+        /* Date YYYY-MM-DD, DD-MM-YYYY, or MM/DD/YYYY */
         int mo, dy, yr, consumed = 0;
-        if (sscanf(p, "%4d-%2d-%2d%n", &yr, &mo, &dy, &consumed) == 3 && consumed >= 8 && !isdigit((unsigned char)p[consumed])) {
+        if (sscanf(p, "%4d-%2d-%2d%n", &yr, &mo, &dy, &consumed) == 3 && consumed >= 8 && yr > 999 && !isdigit((unsigned char)p[consumed])) {
             p += consumed;
-            ADD_NT({ if (mo >= 1 && mo <= 12) push_w(&_nt, &_c, &_n, MONTHS[mo]); emit_ord(dy, &_nt, &_c, &_n); emit_year(yr, &_nt, &_c, &_n); }, "date");
+            ADD_NT({
+                if (is_nl) { emit_int_nl(dy, &_nt, &_c, &_n); if (mo>=1&&mo<=12) push_w(&_nt, &_c, &_n, MONTHS_NL[mo]); emit_year_nl(yr, &_nt, &_c, &_n); }
+                else { if (mo >= 1 && mo <= 12) push_w(&_nt, &_c, &_n, MONTHS[mo]); emit_ord(dy, &_nt, &_c, &_n); emit_year(yr, &_nt, &_c, &_n); }
+            }, "date");
+            continue;
+        }
+        if (sscanf(p, "%2d-%2d-%4d%n", &dy, &mo, &yr, &consumed) == 3 && consumed >= 8 && yr > 999 && !isdigit((unsigned char)p[consumed])) {
+            p += consumed;
+            ADD_NT({
+                if (is_nl) { emit_int_nl(dy, &_nt, &_c, &_n); if (mo>=1&&mo<=12) push_w(&_nt, &_c, &_n, MONTHS_NL[mo]); emit_year_nl(yr, &_nt, &_c, &_n); }
+                else { if (mo >= 1 && mo <= 12) push_w(&_nt, &_c, &_n, MONTHS[mo]); emit_ord(dy, &_nt, &_c, &_n); emit_year(yr, &_nt, &_c, &_n); }
+            }, "date");
             continue;
         }
         if (sscanf(p, "%2d/%2d/%4d%n", &mo, &dy, &yr, &consumed) == 3 && consumed >= 6 && p[consumed - 1] != '/' && !isdigit((unsigned char)p[consumed])) {
             p += consumed;
+            if (is_nl) { int tmp = mo; mo = dy; dy = tmp; }
             if (yr < 100) yr += (yr < 50 ? 2000 : 1900);
-            ADD_NT({ if (mo >= 1 && mo <= 12) push_w(&_nt, &_c, &_n, MONTHS[mo]); emit_ord(dy, &_nt, &_c, &_n); emit_year(yr, &_nt, &_c, &_n); }, "date");
+            ADD_NT({
+                if (is_nl) { emit_int_nl(dy, &_nt, &_c, &_n); if (mo>=1&&mo<=12) push_w(&_nt, &_c, &_n, MONTHS_NL[mo]); emit_year_nl(yr, &_nt, &_c, &_n); }
+                else { if (mo >= 1 && mo <= 12) push_w(&_nt, &_c, &_n, MONTHS[mo]); emit_ord(dy, &_nt, &_c, &_n); emit_year(yr, &_nt, &_c, &_n); }
+            }, "date");
             continue;
         }
         /* Time HH:MM [am|pm] */
@@ -2015,12 +2121,17 @@ static int semiotic_normalize(const Rewriter *rw, const RomanCtx *rc, const char
             else if (strncasecmp(q, "a.m.", 4) == 0) { per = 1; p = q + 4; }
             else if (strncasecmp(q, "p.m.", 4) == 0) { per = 2; p = q + 4; }
             ADD_NT({
-                emit_int(hr, &_nt, &_c, &_n);
-                if (mn == 0) { if (!per) push_w(&_nt, &_c, &_n, "o'clock"); }
-                else if (mn < 10) { push_w(&_nt, &_c, &_n, "o_letter"); push_w(&_nt, &_c, &_n, ONES[mn]); }
-                else emit_int(mn, &_nt, &_c, &_n);
-                if (per == 1) { push_w(&_nt, &_c, &_n, "a_letter"); push_w(&_nt, &_c, &_n, "m_letter"); }
-                else if (per == 2) { push_w(&_nt, &_c, &_n, "p_letter"); push_w(&_nt, &_c, &_n, "m_letter"); }
+                if (is_nl) {
+                    emit_int_nl(hr, &_nt, &_c, &_n); push_w(&_nt, &_c, &_n, "uur");
+                    if (mn > 0) { if (mn < 10) { push_w(&_nt, &_c, &_n, "nul"); push_w(&_nt, &_c, &_n, ONES_NL[mn]); } else emit_int_nl(mn, &_nt, &_c, &_n); }
+                } else {
+                    emit_int(hr, &_nt, &_c, &_n);
+                    if (mn == 0) { if (!per) push_w(&_nt, &_c, &_n, "o'clock"); }
+                    else if (mn < 10) { push_w(&_nt, &_c, &_n, "o_letter"); push_w(&_nt, &_c, &_n, ONES[mn]); }
+                    else emit_int(mn, &_nt, &_c, &_n);
+                    if (per == 1) { push_w(&_nt, &_c, &_n, "a_letter"); push_w(&_nt, &_c, &_n, "m_letter"); }
+                    else if (per == 2) { push_w(&_nt, &_c, &_n, "p_letter"); push_w(&_nt, &_c, &_n, "m_letter"); }
+                }
             }, "time");
             continue;
         }
@@ -2034,35 +2145,57 @@ static int semiotic_normalize(const Rewriter *rw, const RomanCtx *rc, const char
                 is_frac = 1; p += consumed;
             } else {
                 const char *d0 = p; if (*p == '-') p++;
-                while (isdigit((unsigned char)*p) || (*p == ',' && isdigit((unsigned char)p[1]))) p++;
-                if (*p == '.' && isdigit((unsigned char)p[1])) {
+                while (isdigit((unsigned char)*p) || (!is_nl && *p == ',' && isdigit((unsigned char)p[1]))) p++;
+                if ((*p == '.' || (is_nl && *p == ',')) && isdigit((unsigned char)p[1])) {
                     is_dec = 1; p++; while (isdigit((unsigned char)*p)) p++;
-                } else if ((p[0]=='s'&&p[1]=='t')||(p[0]=='n'&&p[1]=='d')||(p[0]=='r'&&p[1]=='d')||(p[0]=='t'&&p[1]=='h')) {
-                    if (!isalpha((unsigned char)p[2])) { is_ord = 1; p += 2; }
+                } else if (!is_nl && ((p[0]=='s'&&p[1]=='t')||(p[0]=='n'&&p[1]=='d')||(p[0]=='r'&&p[1]=='d')||(p[0]=='t'&&p[1]=='h')) && !isalpha((unsigned char)p[2])) {
+                    is_ord = 1; p += 2;
+                } else if (is_nl) {
+                    if (p[0]=='s'&&p[1]=='t'&&p[2]=='e'&&!isalpha((unsigned char)p[3])) { is_ord = 1; p += 3; }
+                    else if (p[0]=='d'&&p[1]=='e'&&!isalpha((unsigned char)p[2])) { is_ord = 1; p += 2; }
+                    else if (p[0]=='e'&&!isalpha((unsigned char)p[1])) { is_ord = 1; p += 1; }
                 }
                 wv = parse_num_commas(d0, (size_t)(p - d0));
             }
             const char *uq = p; while (*uq == ' ') uq++;
             const char *usg = NULL, *upl = NULL; size_t ulen = 0;
-            if (match_unit(uq, &usg, &upl, &ulen)) {
+            if (match_unit(uq, is_nl, &usg, &upl, &ulen)) {
                 p = uq + ulen;
                 ADD_NT({
                     if (is_frac) {
-                        if (has_w) { emit_int(wv, &_nt, &_c, &_n); push_w(&_nt, &_c, &_n, "and"); }
-                        emit_int(num, &_nt, &_c, &_n);
-                        if (den == 2) push_w(&_nt, &_c, &_n, num == 1 ? "half" : "halves");
-                        else if (den == 4) push_w(&_nt, &_c, &_n, num == 1 ? "quarter" : "quarters");
-                        else emit_ord(den, &_nt, &_c, &_n);
-                        push_w(&_nt, &_c, &_n, "of"); push_w(&_nt, &_c, &_n, "a_determiner"); push_w(&_nt, &_c, &_n, usg);
+                        if (is_nl) {
+                            if (has_w) { emit_int_nl(wv, &_nt, &_c, &_n); push_w(&_nt, &_c, &_n, "en"); }
+                            emit_int_nl(num, &_nt, &_c, &_n);
+                            if (den == 2) push_w(&_nt, &_c, &_n, num == 1 ? "half" : "halve");
+                            else if (den == 4) push_w(&_nt, &_c, &_n, "kwart");
+                            else emit_ord_nl(den, &_nt, &_c, &_n);
+                            push_w(&_nt, &_c, &_n, "van"); push_w(&_nt, &_c, &_n, "een"); push_w(&_nt, &_c, &_n, usg);
+                        } else {
+                            if (has_w) { emit_int(wv, &_nt, &_c, &_n); push_w(&_nt, &_c, &_n, "and"); }
+                            emit_int(num, &_nt, &_c, &_n);
+                            if (den == 2) push_w(&_nt, &_c, &_n, num == 1 ? "half" : "halves");
+                            else if (den == 4) push_w(&_nt, &_c, &_n, num == 1 ? "quarter" : "quarters");
+                            else emit_ord(den, &_nt, &_c, &_n);
+                            push_w(&_nt, &_c, &_n, "of"); push_w(&_nt, &_c, &_n, "a_determiner"); push_w(&_nt, &_c, &_n, usg);
+                        }
                     } else {
                         if (is_dec) {
-                            const char *dot = strchr(ns, '.');
-                            emit_int(parse_num_commas(ns, (size_t)(dot - ns)), &_nt, &_c, &_n);
-                            push_w(&_nt, &_c, &_n, "point");
+                            const char *dot = strpbrk(ns, ".,");
+                            if (is_nl) {
+                                emit_int_nl(parse_num_commas(ns, (size_t)(dot - ns)), &_nt, &_c, &_n);
+                                push_w(&_nt, &_c, &_n, "komma");
+                            } else {
+                                emit_int(parse_num_commas(ns, (size_t)(dot - ns)), &_nt, &_c, &_n);
+                                push_w(&_nt, &_c, &_n, "point");
+                            }
                             char fp[64]; size_t fl = (size_t)(uq - dot - 1); while (fl && dot[1 + fl - 1] == ' ') fl--;
                             if (fl > 63) fl = 63; memcpy(fp, dot + 1, fl); fp[fl] = '\0';
-                            emit_digits(fp, 1, &_nt, &_c, &_n);
-                        } else emit_int(wv, &_nt, &_c, &_n);
+                            if (is_nl && fl == 2 && fp[0] != '0') emit_int_nl(atoi(fp), &_nt, &_c, &_n);
+                            else if (is_nl) for (size_t k=0;k<fl;k++) { if (isdigit((unsigned char)fp[k])) push_w(&_nt, &_c, &_n, ONES_NL[fp[k]-'0']); }
+                            else emit_digits(fp, 1, &_nt, &_c, &_n);
+                        } else {
+                            if (is_nl) emit_int_nl(wv, &_nt, &_c, &_n); else emit_int(wv, &_nt, &_c, &_n);
+                        }
                         const char *u_str = (!is_dec && wv == 1) ? usg : upl;
                         char ubuf[64]; snprintf(ubuf, sizeof(ubuf), "%s", u_str);
                         for (char *tok = strtok(ubuf, " "); tok; tok = strtok(NULL, " ")) push_w(&_nt, &_c, &_n, tok);
@@ -2072,43 +2205,68 @@ static int semiotic_normalize(const Rewriter *rw, const RomanCtx *rc, const char
             }
             if (is_frac) {
                 ADD_NT({
-                    if (has_w) { emit_int(wv, &_nt, &_c, &_n); push_w(&_nt, &_c, &_n, "and"); }
-                    emit_int(num, &_nt, &_c, &_n);
-                    if (den == 2) push_w(&_nt, &_c, &_n, num == 1 ? "half" : "halves");
-                    else if (den == 4) push_w(&_nt, &_c, &_n, num == 1 ? "quarter" : "quarters");
-                    else emit_ord(den, &_nt, &_c, &_n);
+                    if (is_nl) {
+                        if (has_w) { emit_int_nl(wv, &_nt, &_c, &_n); push_w(&_nt, &_c, &_n, "en"); }
+                        emit_int_nl(num, &_nt, &_c, &_n);
+                        if (den == 2) push_w(&_nt, &_c, &_n, num == 1 ? "half" : "halve");
+                        else if (den == 4) push_w(&_nt, &_c, &_n, "kwart");
+                        else emit_ord_nl(den, &_nt, &_c, &_n);
+                    } else {
+                        if (has_w) { emit_int(wv, &_nt, &_c, &_n); push_w(&_nt, &_c, &_n, "and"); }
+                        emit_int(num, &_nt, &_c, &_n);
+                        if (den == 2) push_w(&_nt, &_c, &_n, num == 1 ? "half" : "halves");
+                        else if (den == 4) push_w(&_nt, &_c, &_n, num == 1 ? "quarter" : "quarters");
+                        else emit_ord(den, &_nt, &_c, &_n);
+                    }
                 }, "fraction");
                 continue;
             }
             if (is_dec) {
                 ADD_NT({
-                    const char *dot = strchr(ns, '.');
-                    emit_int(parse_num_commas(ns, (size_t)(dot - ns)), &_nt, &_c, &_n);
-                    push_w(&_nt, &_c, &_n, "point");
+                    const char *dot = strpbrk(ns, ".,");
+                    if (is_nl) {
+                        emit_int_nl(parse_num_commas(ns, (size_t)(dot - ns)), &_nt, &_c, &_n);
+                        push_w(&_nt, &_c, &_n, "komma");
+                    } else {
+                        emit_int(parse_num_commas(ns, (size_t)(dot - ns)), &_nt, &_c, &_n);
+                        push_w(&_nt, &_c, &_n, "point");
+                    }
                     char fp[64]; size_t fl = (size_t)(p - dot - 1); if (fl > 63) fl = 63;
-                    memcpy(fp, dot + 1, fl); fp[fl] = '\0'; emit_digits(fp, 1, &_nt, &_c, &_n);
+                    memcpy(fp, dot + 1, fl); fp[fl] = '\0';
+                    if (is_nl && fl == 2 && fp[0] != '0') emit_int_nl(atoi(fp), &_nt, &_c, &_n);
+                    else if (is_nl) for (size_t k=0;k<fl;k++) { if (isdigit((unsigned char)fp[k])) push_w(&_nt, &_c, &_n, ONES_NL[fp[k]-'0']); }
+                    else emit_digits(fp, 1, &_nt, &_c, &_n);
                 }, "decimal");
                 continue;
             }
-            if (is_ord) { ADD_NT({ emit_ord(wv, &_nt, &_c, &_n); }, "ordinal"); continue; }
-            ADD_NT({ emit_int(wv, &_nt, &_c, &_n); }, "cardinal");
+            if (is_ord) { ADD_NT({ if (is_nl) emit_ord_nl(wv, &_nt, &_c, &_n); else emit_ord(wv, &_nt, &_c, &_n); }, "ordinal"); continue; }
+            ADD_NT({ if (is_nl) emit_int_nl(wv, &_nt, &_c, &_n); else emit_int(wv, &_nt, &_c, &_n); }, "cardinal");
             continue;
         }
-        /* Words & Abbreviations & Roman Numerals */
-        if (isalpha((unsigned char)*p)) {
+        /* Words & Abbreviations & Roman Numerals (with UTF-8 Latin letters + Dutch leading ') */
+        if (isalpha((unsigned char)*p) || utf8_latin2_alpha(p) || (is_nl && *p == '\'' && (isalpha((unsigned char)p[1]) || utf8_latin2_alpha(p + 1)))) {
             const char *s = p;
-            while (isalnum((unsigned char)*p) || ((*p == '-' || *p == '\'') && isalnum((unsigned char)p[1]))) p++;
+            if (*p == '\'') p++;
+            while (*p) {
+                if (isalnum((unsigned char)*p)) p++;
+                else if (utf8_latin2_alpha(p)) p += 2;
+                else if ((*p == '-' || *p == '\'') && (isalnum((unsigned char)p[1]) || utf8_latin2_alpha(p + 1))) p++;
+                else break;
+            }
             if (*p == '.' && (size_t)(p - s) <= 6) {
                 char ab[16]; size_t al = (size_t)(p - s) + 1;
                 for (size_t i = 0; i < al - 1; i++) ab[i] = (char)tolower((unsigned char)s[i]);
                 ab[al - 1] = '.'; ab[al] = '\0';
-                static const struct { const char *k, *v; } AB[] = {
-                    {"dr.","doctor"},{"mr.","mister"},{"mrs.","missus"},{"ms.","miz"},
-                    {"prof.","professor"},{"sr.","senior"},{"jr.","junior"},{"ave.","avenue"},
-                    {"blvd.","boulevard"},{"rd.","road"},{"vs.","versus"},{"st.","saint"}
+                static const struct { const char *k, *v, *nv; } AB[] = {
+                    {"dr.","doctor","dokter"},{"mr.","mister","meester"},{"mrs.","missus","mevrouw"},
+                    {"ms.","miz","mevrouw"},{"prof.","professor","professor"},{"sr.","senior","senior"},
+                    {"jr.","junior","junior"},{"ave.","avenue","avenue"},{"blvd.","boulevard","boulevard"},
+                    {"rd.","road","road"},{"vs.","versus","versus"},{"st.","saint","sint"},
+                    {"nr.","number","nummer"},{"no.","number","nummer"},{"bv.","by","bijvoorbeeld"},
+                    {"bijv.","by","bijvoorbeeld"},{"enz.","etc","enzovoort"},{"ca.","circa","circa"}
                 };
                 const char *hit = NULL;
-                for (size_t i = 0; i < sizeof(AB)/sizeof(AB[0]); i++) if (strcmp(ab, AB[i].k) == 0) { hit = AB[i].v; break; }
+                for (size_t i = 0; i < sizeof(AB)/sizeof(AB[0]); i++) if (strcmp(ab, AB[i].k) == 0) { hit = is_nl ? AB[i].nv : AB[i].v; break; }
                 if (hit) {
                     p++;
                     ADD_NT({ push_w(&_nt, &_c, &_n, hit); }, "abbreviation");
@@ -2119,17 +2277,26 @@ static int semiotic_normalize(const Rewriter *rw, const RomanCtx *rc, const char
             const char *prev_w = nt > 0 ? arr[nt - 1].words[0] : "";
             int is_ord = 0, rval = roman_classify(rc, w, prev_w, "", &is_ord);
             if (rval > 0) {
-                ADD_NT({ if (is_ord) emit_ord(rval, &_nt, &_c, &_n); else emit_int(rval, &_nt, &_c, &_n); }, is_ord ? "ordinal" : "cardinal");
+                ADD_NT({
+                    if (is_nl) { if (is_ord) emit_ord_nl(rval, &_nt, &_c, &_n); else emit_int_nl(rval, &_nt, &_c, &_n); }
+                    else { if (is_ord) emit_ord(rval, &_nt, &_c, &_n); else emit_int(rval, &_nt, &_c, &_n); }
+                }, is_ord ? "ordinal" : "cardinal");
             } else {
                 ADD_NT({ push_w(&_nt, &_c, &_n, w); }, "word");
             }
             free(w); continue;
         }
-        /* Punctuation */
-        char pc[4] = {*p++, '\0', '\0', '\0'};
-        if (pc[0] == '&') { ADD_NT({ push_w(&_nt, &_c, &_n, "and"); }, "connector"); }
+        /* Punctuation (including multi-byte UTF-8 ellipsis / em-dash) */
+        char pc[8] = {0}; size_t pcl = 1;
+        unsigned char p0 = (unsigned char)*p;
+        if ((p0 & 0xE0) == 0xC0 && p[1]) pcl = 2;
+        else if ((p0 & 0xF0) == 0xE0 && p[1] && p[2]) pcl = 3;
+        else if ((p0 & 0xF8) == 0xF0 && p[1] && p[2] && p[3]) pcl = 4;
+        memcpy(pc, p, pcl); p += pcl;
+        if (pc[0] == '&') { ADD_NT({ push_w(&_nt, &_c, &_n, is_nl ? "en" : "and"); }, "connector"); }
+        else if (pc[0] == '=') { ADD_NT({ push_w(&_nt, &_c, &_n, is_nl ? "is" : "equals"); }, "connector"); }
         else if (pc[0] == '#') { ADD_NT({ push_w(&_nt, &_c, &_n, "#"); }, "symbol"); }
-        else if (nt > 0 && !arr[nt - 1].punct) arr[nt - 1].punct = xstrdup_n(pc, 1);
+        else if (nt > 0 && !arr[nt - 1].punct) arr[nt - 1].punct = xstrdup_n(pc, pcl);
     }
     free(rw_txt);
     *out_toks = arr;
@@ -2449,6 +2616,10 @@ static int g2p_pronounce(const G2pEngine *g, const VpackCtx *vp, const char *wor
         else if ((*p & 0xF8) == 0xF0) cl = 4;
         char ch[8] = {0};
         for (size_t k = 0; k < cl && p[k]; k++) ch[k] = (cl == 1) ? (char)tolower(p[k]) : (char)p[k];
+        if (cl == 2 && (unsigned char)ch[0] == 0xC3) {
+            unsigned char c1 = (unsigned char)ch[1];
+            if ((c1 >= 0x80 && c1 <= 0x96) || (c1 >= 0x98 && c1 <= 0x9E)) ch[1] = (char)(c1 + 0x20);
+        }
         for (uint32_t i = 0; i < g->fst.n_isym; i++) {
             if (strcmp(g->fst.isymbols[i], ch) == 0) { in_ids[n_in++] = i; break; }
         }
@@ -2557,13 +2728,43 @@ static void affix_init(AffixSplitter *af, BlobView far_bv, BlobView pb_bv) {
     }
 }
 
-static int affix_pronounce(const AffixSplitter *af, const Hamlex *hx, const VpackCtx *vp, const char *word, PronVar *pv_out, uint8_t *syn_out, int depth) {
+static int affix_pronounce(const AffixSplitter *af, const Hamlex *hx, const VpackCtx *vp, const G2pEngine *g2p, const char *word, PronVar *pv_out, uint8_t *syn_out, int depth) {
     if (depth > 1 || !af->n_rules) return 0;
     size_t wl = strlen(word);
     for (int i = 0; i < af->n_rules; i++) {
         const AffixRule *r = &af->rules[i];
         size_t al = strlen(r->affix);
-        if (!r->is_sfx || wl <= al || strcmp(word + wl - al, r->affix) != 0) continue;
+        if (!r->is_sfx) {
+            while (al > 0 && r->affix[al - 1] == ' ') al--;
+            if (al == 0 || wl <= al || strncmp(word, r->affix, al) != 0) continue;
+            const char *stem = word + al;
+            PronVar base_pv = {0}; uint8_t syn = 0; int found = 0;
+            int32_t wid = marisa_lookup(hx->words_trie, stem, strlen(stem));
+            if (wid >= 0) {
+                uint32_t pid = (uint32_t)sa_get(&hx->word_to_pron, (uint32_t)wid);
+                if (pid < hx->prons_trie->term.num_1s) {
+                    uint8_t pk[512]; size_t pkl = marisa_key(hx->prons_trie, pid, pk);
+                    PronList pls[4];
+                    if (hx_parse_prons(hx, pk, pkl, pls, 4, hx_ph_cb, (void *)vp) > 0) {
+                        base_pv = pls[0].vars[0]; found = 1;
+                        EntrySub subs[4];
+                        if (hx_decode_subs(hx, (uint32_t)wid, subs, 4, 0) > 0 && subs[0].has_syntax) syn = subs[0].syntax;
+                    }
+                }
+            } else if (g2p && g2p_pronounce(g2p, vp, stem, &base_pv)) {
+                found = 1;
+            }
+            if (!found || base_pv.n_syls == 0) continue;
+            *pv_out = base_pv; *syn_out = syn;
+            if (r->pron && *r->pron && pv_out->syls[0].n_phs < 15) {
+                uint8_t ph = ph_id_by_name(vp, r->pron);
+                memmove(&pv_out->syls[0].phs[1], &pv_out->syls[0].phs[0], pv_out->syls[0].n_phs);
+                pv_out->syls[0].phs[0] = ph;
+                pv_out->syls[0].n_phs++;
+            }
+            return 1;
+        }
+        if (wl <= al || strcmp(word + wl - al, r->affix) != 0) continue;
         char stem[128]; size_t sl = wl - al < 127 ? wl - al : 127;
         memcpy(stem, word, sl); stem[sl] = '\0';
         char cand[128]; strcpy(cand, stem);
@@ -2590,7 +2791,7 @@ static int affix_pronounce(const AffixSplitter *af, const Hamlex *hx, const Vpac
                         if (hx_decode_subs(hx, (uint32_t)wid, subs, 4, 0) > 0 && subs[0].has_syntax) syn = subs[0].syntax;
                     }
                 }
-            } else if (affix_pronounce(af, hx, vp, tries[t], &base_pv, &syn, depth + 1)) {
+            } else if (affix_pronounce(af, hx, vp, g2p, tries[t], &base_pv, &syn, depth + 1)) {
                 found = 1;
             }
             if (!found) continue;
@@ -2894,7 +3095,7 @@ static void fft_radix2(float *re, float *im, int n, int inv) {
         j ^= bit;
         if (i < j) {
             float tr = re[i]; re[i] = re[j]; re[j] = tr;
-            float ti = im[i]; im[i] = im[j]; im[i] = im[i]; im[j] = ti;
+            float ti = im[i]; im[i] = im[j]; im[j] = ti;
         }
     }
     for (int len = 2; len <= n; len <<= 1) {
@@ -3049,8 +3250,105 @@ static void apply_drc(float *buf, int n, float target_gain, float sr) {
 }
 
 /* ------------------------------------------------------------------------- */
-/* TFLite Graph Runner & Linguistic Pipeline Driver                          */
+/* Eigen 1D Cubic B-Spline (CUBIC_INTERPOLATE) & TFLite Graph Runner         */
 /* ------------------------------------------------------------------------- */
+static int bspline_span(double u, int deg, int n_ctrl, const double *knots) {
+    if (u <= knots[deg]) return deg;
+    if (u >= knots[n_ctrl]) return n_ctrl - 1;
+    int lo = deg, hi = n_ctrl;
+    while (lo + 1 < hi) {
+        int mid = (lo + hi) >> 1;
+        if (knots[mid] <= u) lo = mid; else hi = mid;
+    }
+    return lo;
+}
+
+static void bspline_basis(double u, int span, int deg, const double *knots, double *N) {
+    double left[8], right[8];
+    N[0] = 1.0;
+    for (int j = 1; j <= deg; j++) {
+        left[j] = u - knots[span + 1 - j];
+        right[j] = knots[span + j] - u;
+        double saved = 0.0;
+        for (int r = 0; r < j; r++) {
+            double denom = right[r + 1] + left[j - r];
+            double tmp = (denom != 0.0) ? (N[r] / denom) : 0.0;
+            N[r] = saved + right[r + 1] * tmp;
+            saved = left[j - r] * tmp;
+        }
+        N[j] = saved;
+    }
+}
+
+static void cubic_interpolate_eigen(const float *y, int n, int new_len, float *out) {
+    if (n <= 1) {
+        float v = (n == 1) ? y[0] : 0.0f;
+        for (int j = 0; j < new_len; j++) out[j] = v;
+        return;
+    }
+    int deg = n > 3 ? 3 : (n - 1);
+    float *u = xmalloc((size_t)n * sizeof(float));
+    float step = 1.0f / (float)(n - 1);
+    for (int i = 0; i < n; i++) u[i] = (i == n - 1) ? 1.0f : (float)i * step;
+    int n_knots = n + deg + 1;
+    double *knots = xcalloc((size_t)n_knots, sizeof(double));
+    for (int k = 0; k <= deg; k++) knots[k] = (double)u[0];
+    for (int k = n; k < n_knots; k++) knots[k] = (double)u[n - 1];
+    for (int j = 1; j < n - deg; j++) {
+        double sum = 0.0;
+        for (int k = 0; k < deg; k++) sum += (double)u[j + k];
+        knots[j + deg] = sum / (double)deg;
+    }
+    double *A = xcalloc((size_t)n * n, sizeof(double));
+    double *rhs = xmalloc((size_t)n * sizeof(double));
+    double N[8];
+    for (int i = 0; i < n; i++) {
+        int sp = bspline_span((double)u[i], deg, n, knots);
+        bspline_basis((double)u[i], sp, deg, knots, N);
+        for (int k = 0; k <= deg; k++) A[(size_t)i * n + (sp - deg + k)] = N[k];
+        rhs[i] = (double)y[i];
+    }
+    for (int col = 0; col < n; col++) {
+        int piv = col;
+        double best = fabs(A[(size_t)col * n + col]);
+        for (int r = col + 1; r < n; r++) {
+            double v = fabs(A[(size_t)r * n + col]);
+            if (v > best) { best = v; piv = r; }
+        }
+        if (piv != col) {
+            for (int c = col; c < n; c++) {
+                double t = A[(size_t)col * n + c];
+                A[(size_t)col * n + c] = A[(size_t)piv * n + c];
+                A[(size_t)piv * n + c] = t;
+            }
+            double t = rhs[col]; rhs[col] = rhs[piv]; rhs[piv] = t;
+        }
+        double diag = A[(size_t)col * n + col];
+        if (fabs(diag) < 1e-12) continue;
+        for (int r = col + 1; r < n; r++) {
+            double f = A[(size_t)r * n + col] / diag;
+            if (f == 0.0) continue;
+            for (int c = col; c < n; c++) A[(size_t)r * n + c] -= f * A[(size_t)col * n + c];
+            rhs[r] -= f * rhs[col];
+        }
+    }
+    for (int r = n - 1; r >= 0; r--) {
+        double sum = rhs[r];
+        for (int c = r + 1; c < n; c++) sum -= A[(size_t)r * n + c] * rhs[c];
+        double diag = A[(size_t)r * n + r];
+        rhs[r] = (fabs(diag) > 1e-12) ? (sum / diag) : 0.0;
+    }
+    float estep = (new_len > 1) ? (1.0f / (float)(new_len - 1)) : 0.0f;
+    for (int j = 0; j < new_len; j++) {
+        float ue = (new_len == 1 || j == new_len - 1) ? 1.0f : (float)j * estep;
+        int sp = bspline_span((double)ue, deg, n, knots);
+        bspline_basis((double)ue, sp, deg, knots, N);
+        double val = 0.0;
+        for (int k = 0; k <= deg; k++) val += N[k] * rhs[sp - deg + k];
+        out[j] = (float)val;
+    }
+    free(u); free(knots); free(A); free(rhs);
+}
 static void run_graph(const VpackCtx *vp, const RTensor *feeds, int n_feeds,
                       int use_hybrid, float **frames_out, int *n_frames_out, float **durs_out, int *n_ph_out) {
     BlobView gbv = vpack_find(vp, "graph"), wbv = vpack_find(vp, "weights");
@@ -3279,6 +3577,62 @@ static void run_graph(const VpackCtx *vp, const RTensor *feeds, int n_feeds,
             o0->ndim = 1; o0->shape[0] = N; o0->n_elems = N; o0->dtype = 1; o0->i = xmalloc((size_t)N * 4);
             o1->ndim = 1; o1->shape[0] = N; o1->n_elems = N; o1->dtype = 1; o1->i = xmalloc((size_t)N * 4);
             for (int i = 0; i < N; i++) { o0->i[i] = acc; acc += d->i[i]; o1->i[i] = acc; }
+        } else if (op->opcode == 16) { /* SPLIT */
+            const RTensor *ax_t = &env[ins[0]], *val = &env[ins[1]];
+            int axis = ax_t->i[0]; if (axis < 0) axis += val->ndim;
+            int n_out = op->n_out, outer = 1, inner = 1;
+            for (int d = 0; d < axis; d++) outer *= val->shape[d];
+            for (int d = axis + 1; d < val->ndim; d++) inner *= val->shape[d];
+            int dim_sz = val->shape[axis], chunk = dim_sz / n_out;
+            for (int o_i = 0; o_i < n_out; o_i++) {
+                RTensor *do_ = &env[outs[o_i]];
+                do_->ndim = val->ndim; memcpy(do_->shape, val->shape, 16); do_->shape[axis] = chunk;
+                do_->n_elems = outer * chunk * inner; do_->dtype = val->dtype;
+                if (val->dtype == 1) {
+                    do_->i = xmalloc((size_t)do_->n_elems * 4);
+                    for (int r = 0; r < outer; r++) memcpy(do_->i + r * chunk * inner, val->i + (r * dim_sz + o_i * chunk) * inner, (size_t)(chunk * inner) * 4);
+                } else {
+                    do_->f = xmalloc((size_t)do_->n_elems * 4);
+                    for (int r = 0; r < outer; r++) memcpy(do_->f + r * chunk * inner, val->f + (r * dim_sz + o_i * chunk) * inner, (size_t)(chunk * inner) * 4);
+                }
+            }
+        } else if (op->opcode == 17) { /* RESHAPE */
+            const RTensor *x = &env[ins[0]];
+            int tshp[4] = {0}, nd = 0;
+            if (op->asym_quant == 1) {
+                nd = op->keep_dims;
+                const int32_t *ns = iop + op->out_start + op->n_out;
+                for (int d = 0; d < nd && d < 4; d++) tshp[d] = ns[d];
+            } else if (op->n_in >= 2 && ins[1] >= 0 && env[ins[1]].i) {
+                nd = env[ins[1]].n_elems;
+                for (int d = 0; d < nd && d < 4; d++) tshp[d] = env[ins[1]].i[d];
+            }
+            int neg_idx = -1, known = 1;
+            for (int d = 0; d < nd; d++) { if (tshp[d] == -1) neg_idx = d; else known *= tshp[d]; }
+            if (neg_idx >= 0 && known > 0) tshp[neg_idx] = x->n_elems / known;
+            dst->ndim = nd; memcpy(dst->shape, tshp, 16); dst->n_elems = x->n_elems; dst->dtype = x->dtype;
+            if (x->dtype == 1) { dst->i = xmalloc((size_t)x->n_elems * 4); memcpy(dst->i, x->i, (size_t)x->n_elems * 4); }
+            else { dst->f = xmalloc((size_t)x->n_elems * 4); memcpy(dst->f, x->f, (size_t)x->n_elems * 4); }
+        } else if (op->opcode == 18) { /* RANGE */
+            const RTensor *st = &env[ins[0]], *lm = &env[ins[1]], *dl = &env[ins[2]];
+            dst->ndim = 1; dst->dtype = st->dtype;
+            if (st->dtype == 1) {
+                int32_t s = st->i[0], l = lm->i[0], d = dl->i[0];
+                int cnt = (d > 0 && l > s) ? ((l - s + d - 1) / d) : ((d < 0 && l < s) ? ((s - l - d - 1) / (-d)) : 0);
+                dst->shape[0] = cnt; dst->n_elems = cnt; dst->i = xmalloc((size_t)(cnt > 0 ? cnt : 1) * 4);
+                for (int k = 0; k < cnt; k++) dst->i[k] = s + k * d;
+            } else {
+                float s = st->f[0], l = lm->f[0], d = dl->f[0];
+                int cnt = (d != 0.0f && (l - s) / d > 0.0f) ? (int)ceilf((l - s) / d) : 0;
+                dst->shape[0] = cnt; dst->n_elems = cnt; dst->f = xmalloc((size_t)(cnt > 0 ? cnt : 1) * 4);
+                for (int k = 0; k < cnt; k++) dst->f[k] = s + (float)k * d;
+            }
+        } else if (op->opcode == 19) { /* CUBIC_INTERPOLATE */
+            const RTensor *x = &env[ins[0]], *rdim = &env[ins[1]];
+            int T_in = x->shape[0], new_len = rdim->i[0];
+            dst->ndim = 3; dst->shape[0] = new_len; dst->shape[1] = 1; dst->shape[2] = 1;
+            dst->n_elems = new_len; dst->dtype = 0; dst->f = xmalloc((size_t)new_len * 4);
+            cubic_interpolate_eigen(x->f, T_in, new_len, dst->f);
         }
     }
 
@@ -3408,7 +3762,8 @@ int main(int argc, char **argv) {
     SbmSplitter sbm; sbm_init(&sbm, vpack_find(&vp, "sbm"));
     SaftTagger saft; saft_init(&saft, vpack_find(&vp, "morph"));
     Disambiguator dis; disambig_init(&dis, vpack_find(&vp, "disambig_pb"), vpack_find(&vp, "mapping_far"));
-    Rewriter rw; rewriter_init(&rw, vpack_find(&vp, "punct_pb"), vpack_find(&vp, "rewrite_pb"));
+    Rewriter rw; rewriter_init(&rw, vpack_find(&vp, "punct_pb"), vpack_find(&vp, "rewrite_early_pb"));
+    rewriter_add_pb(&rw, vpack_find(&vp, "rewrite_pb"));
     RomanCtx rc; roman_init(&rc, vpack_find(&vp, "roman_far"), vpack_find(&vp, "roman_ctx"));
     AffixSplitter af; affix_init(&af, vpack_find(&vp, "affixes_far"), vpack_find(&vp, "affixes_pb"));
     G2pEngine g2p; g2p_init(&g2p, &vp, vpack_find(&vp, "g2p"));
@@ -3418,7 +3773,7 @@ int main(int argc, char **argv) {
 
     for (int si_s = 0; si_s < nsents; si_s++) {
         NormTok *ntoks = NULL;
-        int ntok = semiotic_normalize(&rw, &rc, sents[si_s], &ntoks);
+        int ntok = semiotic_normalize(&rw, &rc, m->lang, sents[si_s], &ntoks);
         if (ntok == 0) continue;
 
         const char **rtoks = xmalloc((size_t)ntok * sizeof(char *)), **ltoks = xmalloc((size_t)ntok * sizeof(char *));
@@ -3431,6 +3786,7 @@ int main(int argc, char **argv) {
             sems[i] = ntoks[i].sem;
         }
         const char **pcat = xcalloc((size_t)ntok, sizeof(char *)), **fpos = xcalloc((size_t)ntok, sizeof(char *));
+        for (int i = 0; i < ntok; i++) { pcat[i] = "X"; fpos[i] = "NN"; }
         saft_tag(&saft, rtoks, ntok, pcat, fpos);
 
         PronVar *w_pvs = xcalloc((size_t)ntok, sizeof(PronVar));
@@ -3463,7 +3819,15 @@ int main(int argc, char **argv) {
                 }
                 if (lpv.n_syls > 0) { w_pvs[i] = lpv; w_syns[i] = 13; continue; }
             }
-            int32_t wid = marisa_lookup(hx.words_trie, ltoks[i], strlen(ltoks[i]));
+            char cid_base[128]; const char *lookup_w = ltoks[i];
+            if (cid && strncasecmp(cid, ltoks[i], strlen(ltoks[i])) != 0) {
+                const char *cus = strchr(cid, '_');
+                size_t cl = cus ? (size_t)(cus - cid) : strlen(cid);
+                if (cl >= sizeof(cid_base)) cl = sizeof(cid_base) - 1;
+                memcpy(cid_base, cid, cl); cid_base[cl] = '\0';
+                lookup_w = cid_base;
+            }
+            int32_t wid = marisa_lookup(hx.words_trie, lookup_w, strlen(lookup_w));
             if (wid >= 0) {
                 PronList pls[6]; int nl = 0;
                 uint32_t pid = (uint32_t)sa_get(&hx.word_to_pron, (uint32_t)wid);
@@ -3509,8 +3873,13 @@ int main(int argc, char **argv) {
                     if (cid) w_cids[i] = xstrdup_n(cid, strlen(cid));
                 }
             }
-            if (w_pvs[i].n_syls == 0 && !affix_pronounce(&af, &hx, &vp, ltoks[i], &w_pvs[i], &w_syns[i], 0)) {
+            if (w_pvs[i].n_syls == 0 && !affix_pronounce(&af, &hx, &vp, &g2p, ltoks[i], &w_pvs[i], &w_syns[i], 0)) {
                 g2p_pronounce(&g2p, &vp, ltoks[i], &w_pvs[i]);
+            }
+            if (w_pvs[i].n_syls == 0 && strncmp(m->lang, "nl", 2) == 0 && ltoks[i][0] == '\'') {
+                if (!strcmp(ltoks[i], "'t")) { w_pvs[i].n_syls=1; w_pvs[i].syls[0]=(Syl){{ph_id_by_name(&vp,"@"),ph_id_by_name(&vp,"t")},2,100}; w_syns[i]=9; }
+                else if (!strcmp(ltoks[i], "'s")) { w_pvs[i].n_syls=1; w_pvs[i].syls[0]=(Syl){{ph_id_by_name(&vp,"s")},1,100}; w_syns[i]=9; }
+                else if (!strcmp(ltoks[i], "'k")) { w_pvs[i].n_syls=1; w_pvs[i].syls[0]=(Syl){{ph_id_by_name(&vp,"k")},1,100}; w_syns[i]=9; }
             }
             if (w_pvs[i].n_syls == 0) {
                 w_pvs[i].n_syls = 1; w_pvs[i].syls[0].n_phs = 1;
@@ -3531,8 +3900,8 @@ int main(int argc, char **argv) {
             if (w_pls[i].n_vars > 1) {
                 int vi = vsm_select(&vsm, &vp, w_cids[i] ? w_cids[i] : ltoks[i], i + 1, v_strs, v_pvs, ntok + 2, fpos[i]);
                 if (vi >= 0 && vi < w_pls[i].n_vars) var_idx = vi;
-                else if (!strcmp(ltoks[i], "a")) var_idx = 1;
-                else if (!strcmp(ltoks[i], "the") && i + 1 < ntok && w_pvs[i + 1].n_syls > 0) {
+                else if (!strncmp(m->lang, "en", 2) && !strcmp(ltoks[i], "a")) var_idx = 1;
+                else if (!strncmp(m->lang, "en", 2) && !strcmp(ltoks[i], "the") && i + 1 < ntok && w_pvs[i + 1].n_syls > 0) {
                     uint8_t np = w_pvs[i + 1].syls[0].phs[0];
                     var_idx = ((m->vow_mask >> np) & 1ULL) ? 0 : 1;
                 }

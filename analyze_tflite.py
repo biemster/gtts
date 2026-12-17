@@ -6,8 +6,10 @@ pack compiler (.vpack) for burdock_valerian_model packs.
 
 Usage:
     python3 analyze_tflite.py burdock_valerian_model.tflite --run-test --export-dir ./out_burdock
-    python3 analyze_tflite.py googletts/en-us-x-multi/burdock_valerian_model.tflite \
-        --export-dir ./out_burdock --export-pack ./googletts/en-us-x-multi ./en_us.vpack
+    python3 analyze_tflite.py en-us-x-multi/burdock_valerian_model.tflite \
+        --export-dir ./out_burdock --export-pack ./en-us-x-multi ./en_us.vpack
+    python3 analyze_tflite.py nl-nl-x-multi/burdock_valerian_model.tflite \
+        --export-dir ./out_nl --export-pack ./nl-nl-x-multi ./nl_nl.vpack
 """
 
 import argparse
@@ -353,9 +355,45 @@ def _pb(b: bytes):
         elif wt == 1: v = b[p:p + 8]; p += 8
         elif wt == 2: n, p = _rv(b, p); v = b[p:p + n]; p += n
         elif wt == 5: v = b[p:p + 4]; p += 4
-        else: break
+        else: raise ValueError(f"Unsupported wire type {wt}")
         out.append((fn, wt, v))
     return out
+
+
+def _pb_strings(b: bytes) -> list[str]:
+    out = []
+    try:
+        for _fn, wt, val in _pb(b):
+            if wt == 2:
+                try:
+                    s = val.decode("utf-8")
+                    if s and all(32 <= ord(c) < 127 or c in "\n\t" for c in s):
+                        out.append(s)
+                except UnicodeDecodeError:
+                    pass
+                if len(val) >= 2:
+                    out.extend(_pb_strings(val))
+    except Exception:
+        pass
+    return out
+
+
+def _fb_slots(buf: memoryview, tbl: int):
+    voff = tbl - struct.unpack_from("<i", buf, tbl)[0]
+    vsz, _ = struct.unpack_from("<HH", buf, voff)
+    return struct.unpack_from(f"<{(vsz - 4) // 2}H", buf, voff + 4)
+
+
+def _fb_uoff(buf: memoryview, tbl: int, slot: int) -> int | None:
+    if slot == 0:
+        return None
+    pos = tbl + slot
+    return pos + struct.unpack_from("<I", buf, pos)[0]
+
+
+def _fb_str(buf: memoryview, str_off: int) -> str:
+    n, = struct.unpack_from("<I", buf, str_off)
+    return bytes(buf[str_off + 4:str_off + 4 + n]).decode("utf-8", errors="replace")
 
 
 _OP_CODES = {
@@ -364,6 +402,7 @@ _OP_CODES = {
     "CUSTOM:UNROLL_BROADCAST_IDX": 10, "CUSTOM:COARSE_CODING": 11,
     "CUSTOM:FUSED_SEQ_LSTM": 12, "UNIDIRECTIONAL_SEQUENCE_RNN": 13,
     "CUSTOM:MODIFY_AND_ROUND_DURATIONS": 14, "CUSTOM:DURATIONS_TO_IDX": 15,
+    "SPLIT": 16, "RESHAPE": 17, "RANGE": 18, "CUSTOM:CUBIC_INTERPOLATE": 19,
 }
 _DT_CODES = {"FLOAT32": 0, "INT32": 1, "INT8": 2, "INT64": 3}
 
@@ -387,6 +426,11 @@ def _compile_vpack_graph(graph_doc: dict) -> bytes:
         act = int(bopts.get("FusedActivationFunction", 0))
         kd = 1 if bopts.get("KeepDims", False) else 0
         aq = 1 if bopts.get("AsymmetricQuantizeInputs", False) else 0
+        if op["op"] == "RESHAPE" and "NewShape" in bopts:
+            ns = [int(x) for x in bopts["NewShape"]]
+            kd = len(ns)
+            aq = 1
+            io_pool.extend(ns)
         op_recs.extend(struct.pack("<IHHiiBB2xII", code, len(op["inputs"]), len(op["outputs"]), axis, act, kd, aq, in_start, out_start))
 
     t_recs = bytearray()
@@ -411,15 +455,14 @@ def _compile_vpack_graph(graph_doc: dict) -> bytes:
     return hdr + in_b + out_b + pad_io + t_recs + op_recs + pool_b
 
 
-def _compile_vpack_meta(pack_dir: Path, graph_doc: dict) -> bytes:
-    """Pre-compiles all pack config .pb/.textproto metadata into flat C-friendly binary tables."""
-    # 1. Pipeline / audio params / speaker list
-    sr, hop_sec, trim_start, pf_beta, max_v, uv_db, drc_type, mute_sil = 24000, 0.005, 0.015, 0.221581, 7000.0, -6.0, 2, 1
-    def_spk = "hol"
-    resources, speakers = {}, []
+def _discover_pipeline_resources(pack_dir: Path) -> tuple[dict[str, Path], float, int]:
+    res: dict[str, Path] = {}
+    trim_start, mute_sil = 0.015, 1
+    p_cands = [p for p in sorted(pack_dir.glob("*.pipeline.pb")) if "backend" not in p.name]
+    if (pack_dir / "pipeline.pb").exists():
+        p_cands.append(pack_dir / "pipeline.pb")
 
-    pp = next((p for p in sorted(pack_dir.glob("*.pipeline.pb")) if "backend" not in p.name), None) or (pack_dir / "pipeline.pb")
-    if pp.exists():
+    for pp in p_cands:
         for fn, wt, val in _pb(pp.read_bytes()):
             if fn == 1 and wt == 2:
                 d = {k: v.decode("utf-8", "replace") for k, t, v in _pb(val) if t == 2 and k in (1, 2)}
@@ -436,17 +479,114 @@ def _compile_vpack_meta(pack_dir: Path, graph_doc: dict) -> bytes:
             elif fn == 3 and wt == 2:
                 rn = next((v.decode("utf-8", "replace") for k, t, v in _pb(val) if k == 1 and t == 2), "")
                 rp = next((v for k, t, v in _pb(val) if k == 3 and t == 2), b"")
-                if rp:
-                    for m in re.finditer(rb"[A-Za-z0-9_.-]+\.(?:pb|bin|fb|far|fst|tflite)|en_morphology", rp):
-                        cand = pack_dir / m.group(0).decode("ascii")
-                        if cand.exists() and rn not in resources:
-                            resources[rn] = cand
-                    if rn == "audio_manipulation_params":
-                        for _ek, et, ev in _pb(rp):
-                            if et == 2:
-                                for ak, at, av in _pb(ev):
-                                    if ak == 5 and at == 0:
-                                        mute_sil = 1 if av else 0
+                if not rp or not rn:
+                    continue
+                for s in _pb_strings(rp):
+                    cand = pack_dir / s
+                    if cand.is_file() and rn not in res:
+                        res[rn] = cand
+                if rn == "audio_manipulation_params":
+                    for _ek, et, ev in _pb(rp):
+                        if et == 2:
+                            for ak, at, av in _pb(ev):
+                                if ak == 5 and at == 0:
+                                    mute_sil = 1 if av else 0
+    return res, trim_start, mute_sil
+
+
+def _resolve_chive_tmap(pack_dir: Path, graph_doc: dict) -> list[int]:
+    sg = graph_doc["subgraphs"][0]
+    bn = {t["name"]: t["index"] for t in sg["tensors"]}
+    ins, outs = sg["inputs"], sg["outputs"]
+    names = {}
+
+    cp = pack_dir / "chive_model_fused.pb"
+    if cp.exists():
+        for fn, wt, val in _pb(cp.read_bytes()):
+            if wt != 2:
+                continue
+            if fn == 12:
+                for sf, swt, sv in _pb(val):
+                    if sf == 1 and swt == 2:
+                        nm = next((v.decode("utf-8", "replace") for k, t, v in _pb(sv) if k == 1 and t == 2), "")
+                        if nm:
+                            names["acoustic_out"] = nm
+            elif fn == 13:
+                for sf, swt, sv in _pb(val):
+                    if sf == 2 and swt == 2:
+                        nm = next((v.decode("utf-8", "replace") for k, t, v in _pb(sv) if k == 1 and t == 2), "")
+                        if nm:
+                            names["dur_sec_out"] = nm
+            elif fn == 14:
+                items = [sv for sf, swt, sv in _pb(val) if swt == 2]
+                keys = [("w_start", "w_end"), ("s_start", "s_end"), ("p_start", "p_end")]
+                for idx, sv in enumerate(items[:3]):
+                    sub = {k: next((v.decode("utf-8", "replace") for sk, st, v in _pb(vbytes) if sk == 1 and st == 2), "")
+                           for k, t, vbytes in _pb(sv) if t == 2 and k in (1, 2)}
+                    if 1 in sub: names[keys[idx][0]] = sub[1]
+                    if 2 in sub: names[keys[idx][1]] = sub[2]
+            elif fn == 19:
+                fmap = {2: "sentence", 3: "word", 4: "syllable", 5: "phoneme"}
+                for sf, swt, sv in _pb(val):
+                    if sf in fmap and swt == 2:
+                        nm = next((v.decode("utf-8", "replace") for k, t, v in _pb(sv) if k == 1 and t == 2), "")
+                        if nm:
+                            names[fmap[sf]] = nm
+            elif fn == 21:
+                for sf, swt, sv in _pb(val):
+                    if sf == 1 and swt == 2:
+                        nm = next((v.decode("utf-8", "replace") for k, t, v in _pb(sv) if k == 1 and t == 2), "")
+                        if nm:
+                            names["style"] = nm
+            elif fn == 22:
+                for sf, swt, sv in _pb(val):
+                    if swt == 2 and sf in (1, 2):
+                        nm = next((v.decode("utf-8", "replace") for k, t, v in _pb(sv) if k == 1 and t == 2), "")
+                        if nm:
+                            names["dur_ovr" if sf == 1 else "dur_scl"] = nm
+
+    dur_frames_tid = next(
+        (op["outputs"][1] for op in sg["operators"]
+         if op["op"] == "CUSTOM:MODIFY_AND_ROUND_DURATIONS" and len(op["outputs"]) > 1),
+        95,
+    )
+    def g(k, fb):
+        nm = names.get(k)
+        return bn[nm] if (nm and nm in bn) else fb
+
+    return [
+        g("w_start", ins[0]), g("w_end", ins[1]),
+        g("s_start", ins[2]), g("s_end", ins[3]),
+        g("p_start", ins[4]), g("p_end", ins[5]),
+        g("sentence", ins[6]), g("word", ins[7]), g("style", ins[8]),
+        g("syllable", ins[9]), g("phoneme", ins[10]),
+        g("dur_ovr", ins[11]), g("dur_scl", ins[12]),
+        g("acoustic_out", outs[-1]),
+        g("dur_sec_out", outs[0] if len(outs) > 1 else 94),
+        dur_frames_tid,
+    ]
+
+
+def _detect_pack_lang(pack_dir: Path, res: dict[str, Path]) -> str:
+    hp = res.get("lexicon") or next(iter(sorted(pack_dir.glob("*.hlex.bin"))), None)
+    if hp and hp.exists():
+        mv = memoryview(hp.read_bytes())
+        if len(mv) >= 16 and bytes(mv[4:8]) == b"TTS0":
+            root, = struct.unpack_from("<I", mv, 0)
+            rs = _fb_slots(mv, root)
+            if rs and rs[0]:
+                lang = _fb_str(mv, _fb_uoff(mv, root, rs[0])).strip().lower()
+                if lang:
+                    return lang[:3]
+    return pack_dir.name.split("-", 1)[0][:3].lower()
+
+
+def _compile_vpack_meta(pack_dir: Path, graph_doc: dict) -> bytes:
+    """Pre-compiles all pack config .pb/.textproto metadata into flat C-friendly binary tables."""
+    sr, hop_sec, pf_beta, max_v, uv_db, drc_type = 24000, 0.005, 0.221581, 7000.0, -6.0, 2
+    def_spk, speakers = "hol", []
+    resources, trim_start, mute_sil = _discover_pipeline_resources(pack_dir)
+    lang = _detect_pack_lang(pack_dir, resources)
 
     bpt = pack_dir / "backend_pipeline.textproto"
     if bpt.exists():
@@ -459,7 +599,7 @@ def _compile_vpack_meta(pack_dir: Path, graph_doc: dict) -> bytes:
             if sn:
                 speakers.append((sn.group(1), 1 if (gn and gn.group(1) == "male") else 0, float(og.group(1)) if og else 1.0))
 
-    fc_p = resources.get("acoustic_frame_config", pack_dir / "burdock_frame_config.pb")
+    fc_p = resources.get("acoustic_frame_config") or (pack_dir / "burdock_frame_config.pb")
     if fc_p.exists():
         for fn, wt, val in _pb(fc_p.read_bytes()):
             if fn == 1 and wt == 5: hop_sec, = struct.unpack("<f", val)
@@ -477,30 +617,10 @@ def _compile_vpack_meta(pack_dir: Path, graph_doc: dict) -> bytes:
                             elif vk == 11 and vt == 5: pf_beta, = struct.unpack("<f", vv)
                             elif vk == 13 and vt == 0: drc_type = int(vv)
 
-    sg = graph_doc["subgraphs"][0]
-    bn = {t["name"]: t["index"] for t in sg["tensors"]}
-    ins, outs = sg["inputs"], sg["outputs"]
-    tmap = [
-        bn.get("Prepare/words/words_start_index:0", ins[0]),
-        bn.get("Prepare/words/words_max_end:0", ins[1]),
-        bn.get("Prepare/syllables/syllables_start_index:0", ins[2]),
-        bn.get("Prepare/syllables/syllables_max_end:0", ins[3]),
-        bn.get("Prepare/phones/phones_start_index:0", ins[4]),
-        bn.get("Prepare/phones/phones_max_end:0", ins[5]),
-        bn.get("Prepare/sentence_linguistics_input_data:0", ins[6]),
-        bn.get("Prepare/word_linguistics_input_data:0", ins[7]),
-        bn.get("Prepare/sentence_embedding_placeholder_data:0", ins[8]),
-        bn.get("Prepare/syllable_linguistics_input_data:0", ins[9]),
-        bn.get("Prepare/phoneme_linguistics_input_data:0", ins[10]),
-        bn.get("Prepare/phoneme_duration_input_data:0", ins[11]),
-        bn.get("Prepare/phoneme_duration_scale_data:0", ins[12]),
-        bn.get("AfterBuild/Select:0", outs[-1]),
-        bn.get("AfterBuild/Select_1:0", 94),
-        95,
-    ]
+    tmap = _resolve_chive_tmap(pack_dir, graph_doc)
     def_spk_idx = next((i for i, s in enumerate(speakers) if s[0] == def_spk), 0)
 
-    # 2. Feature layout from burdock_model.params.pb
+    # Feature layout from burdock_model.params.pb
     f1, f2 = [], defaultdict(list)
     for fn, wt, val in _pb((pack_dir / "burdock_model.params.pb").read_bytes()):
         if fn == 1 and wt == 2:
@@ -548,8 +668,8 @@ def _compile_vpack_meta(pack_dir: Path, graph_doc: dict) -> bytes:
                 col += 1
         fam_dims[fam] = col
 
-    # 3. Phonology bitmasks & phoneme attributes
-    ph_path = resources.get("phonology", pack_dir / "en_us_phonology.pb")
+    # Phonology bitmasks & phoneme attributes
+    ph_path = resources.get("phonology") or next(iter(sorted(pack_dir.glob("*_phonology.pb"))), pack_dir / "en_us_phonology.pb")
     phonemes, def_vow = {}, "eI"
     onsets, codas, ex_on, ex_co = [], [], [], []
     st_to_nuc, st_ranges_raw = defaultdict(set), []
@@ -579,6 +699,8 @@ def _compile_vpack_meta(pack_dir: Path, graph_doc: dict) -> bytes:
         elif fn == 35: sec_st = val
 
     ph_order = ["sil"] + sorted(k for k in phonemes if k != "sil")
+    if len(ph_order) > 64:
+        raise ValueError(f"Phoneme count {len(ph_order)} exceeds 64-bit VPACK01 bitmasks")
     ph_id_map = {s: i for i, s in enumerate(ph_order)}
     ph_recs = bytearray()
     for s in ph_order:
@@ -643,8 +765,9 @@ def _compile_vpack_meta(pack_dir: Path, graph_doc: dict) -> bytes:
     srr_off = off; off += len(sr_recs)
     str_off = off; off += len(str_pool)
 
+    lang_b = lang.encode("ascii", "ignore")[:3].ljust(4, b"\x00")
     meta_hdr = struct.pack(
-        "<4QI5f4i16i4i12I4B4x",
+        "<4QI5f4i16i4i12I4B4s",
         vow_mask, nuc_mask, red_mask, unred_mask,
         sr, hop_sec, trim_start, pf_beta, max_v, uv_db,
         fam_dims[1], fam_dims[3], fam_dims[4], fam_dims[5],
@@ -653,60 +776,47 @@ def _compile_vpack_meta(pack_dir: Path, graph_doc: dict) -> bytes:
         n_spk, spk_off, n_slots, fsl_off, n_ph, phr_off,
         n_cl, clr_off, n_sr, srr_off, len(str_pool), str_off,
         drc_type, mute_sil, def_spk_idx, ph_id_map.get(def_vow, 0),
+        lang_b,
     )
     assert len(meta_hdr) == 208
     return meta_hdr + spk_recs + feat_slots + ph_recs + (b"\x00" * pad_cl) + cl_recs + sr_recs + str_pool
 
 
-def _discover_pipeline_resources(pack_dir: Path) -> dict[str, Path]:
-    res = {}
-    pp = next((p for p in sorted(pack_dir.glob("*.pipeline.pb")) if "backend" not in p.name), None) or (pack_dir / "pipeline.pb")
-    if pp.exists():
-        for fn, wt, val in _pb(pp.read_bytes()):
-            if fn == 3 and wt == 2:
-                rn = next((v.decode("utf-8", "replace") for k, t, v in _pb(val) if k == 1 and t == 2), "")
-                rp = next((v for k, t, v in _pb(val) if k == 3 and t == 2), b"")
-                if rp:
-                    for m in re.finditer(rb"[A-Za-z0-9_.-]+\.(?:pb|bin|fb|far|fst|tflite)|[a-z]{2}_morphology|en_morphology", rp):
-                        cand = pack_dir / m.group(0).decode("ascii")
-                        if cand.exists() and rn not in res:
-                            res[rn] = cand
-    return res
-
-
 def export_vpack(pack_dir: Path, out_vpack: Path, graph_doc: dict, weights_bytes: bytes):
-    res = _discover_pipeline_resources(pack_dir)
+    res, _, _ = _discover_pipeline_resources(pack_dir)
     blobs: list[tuple[str, bytes]] = [
         ("weights", weights_bytes),
         ("graph", _compile_vpack_graph(graph_doc)),
         ("meta", _compile_vpack_meta(pack_dir, graph_doc)),
     ]
     asset_specs = [
-        ("hlex", "lexicon", "en_us.hlex.bin"),
-        ("hcm", "homograph_classifier_model_resource", "homographs_model_en_us_embedded.bin"),
-        ("vsm", "variant_selection_model_data_resource", "variant_selection_model_en_us_embedded.bin"),
+        ("hlex", "lexicon", "*.hlex.bin"),
+        ("hcm", "homograph_classifier_model_resource", "homographs_model_*.bin"),
+        ("vsm", "variant_selection_model_data_resource", "variant_selection_model_*.bin"),
         ("sbm", "sentence_boundary_model_resource", "sb_model.bin"),
-        ("g2p", "learned_fst_g2p_mapper", "g2p_m3_syls0_stress0_en-US.fst"),
-        ("affixes_far", "affix_word_splitter_grm", "affixes_en_us_android.far"),
-        ("affixes_pb", "affix_word_splitter", "affixes_params_en_us.pb"),
-        ("mapping_far", "homograph_mapping_grammar", "mapping_grammar_en.far"),
-        ("roman_far", "classify_roman_numerals_grm_fst", "roman_numeral_android.far"),
+        ("g2p", "learned_fst_g2p_mapper", "g2p_*.fst"),
+        ("affixes_far", "affix_word_splitter_grm", "affixes_*.far"),
+        ("affixes_pb", "affix_word_splitter", "affixes_params_*.pb"),
+        ("mapping_far", "homograph_mapping_grammar", "mapping_grammar_*.far"),
+        ("roman_far", "classify_roman_numerals_grm_fst", "roman_numeral*.far"),
         ("roman_ctx", "roman_numeral_context_words", "roman_numeral_contexts.pb"),
-        ("verbalize_far", "verbalize_grm_fst", "verbalize_embedded_android.far"),
-        ("pronounce_far", "compound_pronounce_grm_fst", "en_us_pronounce.far"),
-        ("disambig_pb", "disambiguation_rules", "disambiguation_rules_en_us.pb"),
-        ("rewrite_pb", "rewrite_algo", "regexp_rewrite_embedded.pb"),
+        ("verbalize_far", "verbalize_grm_fst", "verbalize*.far"),
+        ("pronounce_far", "compound_pronounce_grm_fst", "*_pronounce.far"),
+        ("disambig_pb", "disambiguation_rules", "disambiguation_rules_*.pb"),
+        ("rewrite_early_pb", "rewrite_early_algo", "regexp_rewrite_early.pb"),
+        ("rewrite_pb", "rewrite_algo", "regexp_rewrite*.pb"),
         ("punct_pb", None, "punctuation.pb"),
-        ("var_ovr_pb", "variant_overrides", "variant_overrides_en_us.pb"),
-        ("tn_params_pb", "textnorm_params", "textnorm_params_embedded_en_us.pb"),
-        ("morph", "analyze_morphology_saft_portable_algo", "en_morphology"),
+        ("var_ovr_pb", "variant_overrides", "variant_overrides_*.pb"),
+        ("tn_params_pb", "textnorm_params", "textnorm_params_*.pb"),
+        ("morph", "analyze_morphology_saft_portable_algo", "*_morphology"),
         ("lettuce_fb", "lettuce_model_resource", "lettuce_model.fb"),
     ]
-    for key, res_name, fallback in asset_specs:
+    for key, res_name, glob_pat in asset_specs:
         fp = res.get(res_name) if res_name else None
-        if fp is None or not fp.exists():
-            fp = pack_dir / fallback
-        if fp.exists():
+        if fp is None or not fp.is_file():
+            cands = sorted(pack_dir.glob(glob_pat))
+            fp = next((c for c in cands if c.is_file() and (key != "rewrite_pb" or "early" not in c.name)), None)
+        if fp is not None and fp.is_file():
             blobs.append((key, fp.read_bytes()))
 
     hdr_size = 64
@@ -783,7 +893,7 @@ def run_runtime_test(model_path: Path, resize_specs: list[str]):
 def main():
     ap = argparse.ArgumentParser(description="Analyze a .tflite model and export Phase-2 C artifacts / VPACK01 mmap bundle.")
     ap.add_argument("model", type=Path, help="Path to .tflite model")
-    ap.add_argument("--dump-ops", type=int, default=80, help="Max operators per subgraph to print")
+    ap.add_argument("--dump-ops", type=int, default=100, help="Max operators per subgraph to print")
     ap.add_argument("--export-dir", type=Path, default=None, help="Export graph.json and 64B-aligned weights.bin")
     ap.add_argument("--export-pack", nargs=2, metavar=("PACK_DIR", "OUT_VPACK"), default=None,
                     help="Compile pack dir + model into single 64B-aligned mmap .vpack")

@@ -1,17 +1,11 @@
 #!/usr/bin/env python3
 r"""
-gtts.py - Phase 0 Pure-Python/NumPy Reference Pipeline for embedded Burdock TTS packs.
+gtts.py - Pure-Python/NumPy Reference Pipeline for multi-language embedded Burdock TTS packs.
 
-Includes native pure-Python decoding & execution for:
-  - Declarative pack config (*.pipeline.pb, backend_pipeline.textproto,
-    burdock_frame_config.pb, engine_config_*.pb, chive_model_fused.pb,
-    burdock_model.params.pb, textnorm_params_*.pb)
-  - Stage D: sb_model.bin (SBM0), regexp_rewrite_embedded.pb, roman_numeral_android.far,
-    lettuce_model.fb, verbalize_embedded_android.far, en_verbalize_spec.pb, en_us_pronounce.far
-  - Stage C: en_morphology (SAFT MemoryImage + EmbeddingNetwork), disambiguation_rules_en_us.pb,
-    mapping_grammar_en.far (LSEQ), homographs_model_en_us_embedded.bin (HCM0)
-  - Stage A/B: en_us.hlex.bin (Hamlex), VSM0, affixes, g2p FST, MaxOnsetSyllabifier,
-    DefaultStresser, 84-op Hybrid INT8 Burdock TFLite, Vocaine 24 kHz DSP vocoder
+Supports both 16-op (en-us, es-es, hi-in) and 20-op (nl-nl, fr-fr, ja-jp)
+burdock_valerian_model.tflite graphs, including SPLIT, RESHAPE, RANGE, and
+CUSTOM:CUBIC_INTERPOLATE (Eigen 1D SplineFitting::Interpolate), plus English &
+Dutch semiotic normalization, prefix/suffix affixes, and optional SAFT/HCM0.
 """
 
 import argparse
@@ -68,6 +62,24 @@ def parse_pb(buf: bytes | memoryview):
     return out
 
 
+def pb_strings(buf: bytes | memoryview) -> list[str]:
+    out = []
+    try:
+        for _fn, wt, val in parse_pb(buf):
+            if wt == 2:
+                try:
+                    s = bytes(val).decode("utf-8")
+                    if s and all(32 <= ord(c) < 127 or c in "\n\t" for c in s):
+                        out.append(s)
+                except UnicodeDecodeError:
+                    pass
+                if len(val) >= 2:
+                    out.extend(pb_strings(val))
+    except Exception:
+        pass
+    return out
+
+
 def parse_pb_groups(buf: bytes | memoryview, pos: int = 0, end: int | None = None):
     if end is None:
         end = len(buf)
@@ -109,6 +121,7 @@ def safe_str(b: bytes | memoryview) -> str:
 
 
 def _rotl32(x: int, r: int) -> int:
+    x &= 0xFFFFFFFF
     return ((x << r) | (x >> (32 - r))) & 0xFFFFFFFF
 
 
@@ -187,8 +200,8 @@ def farmhash32(data: bytes) -> int:
 
     g0 = (n * C1) & 0xFFFFFFFF
     a0, a1, a2, a3, a4 = [(_rotl32((f32(n - off) * C1) & 0xFFFFFFFF, 15) * C2) & 0xFFFFFFFF for off in (4, 8, 16, 12, 20)]
-    h = (_rotl32((_rotl32(n ^ a0, 13) * 5 + 0xE6546B64) ^ a2, 13) * 5 + 0xE6546B64) & 0xFFFFFFFF
-    g = (_rotl32((_rotl32(g0 ^ a1, 13) * 5 + 0xE6546B64) ^ a3, 13) * 5 + 0xE6546B64) & 0xFFFFFFFF
+    h = (_rotl32(((_rotl32(n ^ a0, 13) * 5 + 0xE6546B64) & 0xFFFFFFFF) ^ a2, 13) * 5 + 0xE6546B64) & 0xFFFFFFFF
+    g = (_rotl32(((_rotl32(g0 ^ a1, 13) * 5 + 0xE6546B64) & 0xFFFFFFFF) ^ a3, 13) * 5 + 0xE6546B64) & 0xFFFFFFFF
     f = (_rotl32((g0 + a4) & 0xFFFFFFFF, 13) + 0x71) & 0xFFFFFFFF
     p = 0
     for _ in range((n - 1) // 20):
@@ -225,7 +238,7 @@ def xxh3_64_u32(data: bytes) -> int:
     MX1, MX2 = 0x165667919E3779F9, 0x9FB21C651E98DF25
     n = len(data)
     if n == 0:
-        k0, k1 = struct.unpack_from("<QQ", _XXH3_SEC, 56)
+        k0, k1 = struct.unpack_from("<QQ", _XXH3_SEC, 48)
         h = (k0 ^ k1) & M64
         h = ((h ^ (h >> 33)) * P64_2) & M64
         h = ((h ^ (h >> 29)) * P64_3) & M64
@@ -875,6 +888,7 @@ class HamlexLexicon:
         mv = memoryview(self.raw)
         root, = struct.unpack_from("<I", mv, 0)
         rs = _fb_slots(mv, root)
+        self.lang = _fb_str(mv, _fb_uoff(mv, root, rs[0])).lower() if rs and rs[0] else "en"
         f2 = _fb_uoff(mv, root, rs[2])
         f2s = _fb_slots(mv, f2)
         self.words_trie = MarisaLevel(mv, _fb_uoff(mv, f2, f2s[0]) + 4)
@@ -1200,7 +1214,7 @@ class VariantSelector:
         self.use_s1 = bool(_fb_u8(mv, cfg, cs, 5, 0))
         self.me = MaxEntClassifier(raw)
         self.overrides = defaultdict(list)
-        if ovr_path and ovr_path.exists():
+        if ovr_path and ovr_path.exists() and ovr_path.stat().st_size > 0:
             for fn, wt, val in parse_pb(ovr_path.read_bytes()):
                 if fn == 1 and wt == 2:
                     r = {"next_word": None, "prev_word": None, "variant": 0}
@@ -1223,7 +1237,7 @@ class VariantSelector:
     @staticmethod
     def _syl_str(phs: list[str], st: int) -> str:
         return " ".join(
-            (p + '"' if st == 101 else p + "%") if (st in (101, 102) and any(c in p for c in "{AEIOUVa")) else p
+            (p + '"' if st == 101 else p + "%") if (st in (101, 102) and any(c in p for c in "{AEIOUVa29")) else p
             for p in phs
         )
 
@@ -1626,15 +1640,16 @@ class DisambiguationClassifier:
 # ---------------------------------------------------------------------------
 def _posix_re(pat: str) -> str:
     return (
-        pat.replace("[[:alpha:]]", "[A-Za-z]")
-        .replace("[[:^alpha:]]", "[^A-Za-z]")
+        pat.replace("[[:alpha:]]", "[A-Za-z\u00C0-\u024F]")
+        .replace("[[:^alpha:]]", "[^A-Za-z\u00C0-\u024F]")
+        .replace("[[:word:]]", "[A-Za-z0-9_\u00C0-\u024F]")
         .replace("[[:digit:]]", "[0-9]")
         .replace("[[:digit]]", "[0-9]")
-        .replace("[[:upper:]]", "[A-Z]")
-        .replace("[[:lower:]]", "[a-z]")
+        .replace("[[:upper:]]", "[A-Z\u00C0-\u00DE]")
+        .replace("[[:lower:]]", "[a-z\u00DF-\u024F]")
         .replace("[[:punct:]]", r"""[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~]""")
-        .replace(r"\pL", "[A-Za-z]")
-        .replace(r"\PL", "[^A-Za-z]")
+        .replace(r"\pL", "[A-Za-z\u00C0-\u024F]")
+        .replace(r"\PL", "[^A-Za-z\u00C0-\u024F]")
         .replace(r"\pN", "[0-9]")
         .replace(r"\pP", r"""[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~\u2014\u2026]""")
         .replace(r"\z", r"\Z")
@@ -1642,55 +1657,56 @@ def _posix_re(pat: str) -> str:
 
 
 class RegexpRewriter:
-    def __init__(self, pb_path: Path | None, punct_map: dict[str, str]):
+    def __init__(self, pb_paths: list[Path], punct_map: dict[str, str]):
         self.punct_map = punct_map
         self.maps, self.helpers, self.skip_pats, self.rules = {}, {}, [], []
-        if not (pb_path and pb_path.exists()):
-            return
-        for fn, wt, val in parse_pb(pb_path.read_bytes()):
-            if fn == 2 and wt == 2:
-                mname, pairs = "", {}
-                for k, t, v in parse_pb(val):
-                    if k == 1 and t == 2:
-                        mname = safe_str(v)
-                    elif k == 2 and t == 2:
-                        d = {sk: safe_str(sv) for sk, st, sv in parse_pb(v) if st == 2}
-                        if 1 in d and 2 in d:
-                            pairs[d[1]] = d[2]
-                if mname:
-                    self.maps[mname] = pairs
-            elif fn == 3 and wt == 2:
-                d = {k: safe_str(v) for k, t, v in parse_pb(val) if t == 2}
-                if 7 in d and 2 in d:
-                    try:
-                        self.helpers[d[7]] = (re.compile(_posix_re(d[2])), d.get(4, ""))
-                    except re.error:
-                        pass
-            elif fn == 4 and wt == 2:
-                for k, t, v in parse_pb(val):
-                    if k == 1 and t == 2:
-                        for sk, st, sv in parse_pb(v):
-                            if sk == 2 and st == 2:
-                                d = {rk: safe_str(rv) for rk, rt, rv in parse_pb(sv) if rt == 2}
-                                try:
-                                    pat_s = f"(?:{_posix_re(d.get(1, ''))})({_posix_re(d.get(2, ''))})(?:{_posix_re(d.get(3, ''))})"
-                                    self.skip_pats.append(re.compile(pat_s))
-                                except re.error:
-                                    pass
-                    elif k == 2 and t == 2:
-                        d, mrefs, has_r = {}, [], False
-                        for rk, rt, rv in parse_pb(v):
-                            if rt == 2 and rk in (1, 2, 3, 4):
-                                d[rk] = safe_str(rv)
-                                if rk == 4:
-                                    has_r = True
-                            elif rk == 6 and rt == 2:
-                                mrefs.extend(safe_str(mv) for _mk, mt, mv in parse_pb(rv) if mt == 2)
+        for pb_path in pb_paths:
+            if not (pb_path and pb_path.exists()):
+                continue
+            for fn, wt, val in parse_pb(pb_path.read_bytes()):
+                if fn == 2 and wt == 2:
+                    mname, pairs = "", {}
+                    for k, t, v in parse_pb(val):
+                        if k == 1 and t == 2:
+                            mname = safe_str(v)
+                        elif k == 2 and t == 2:
+                            d = {sk: safe_str(sv) for sk, st, sv in parse_pb(v) if st == 2}
+                            if 1 in d and 2 in d:
+                                pairs[d[1]] = d[2]
+                    if mname:
+                        self.maps[mname] = pairs
+                elif fn == 3 and wt == 2:
+                    d = {k: safe_str(v) for k, t, v in parse_pb(val) if t == 2}
+                    if 7 in d and 2 in d:
                         try:
-                            pat = re.compile(f"({_posix_re(d.get(1, ''))})({_posix_re(d.get(2, ''))})({_posix_re(d.get(3, ''))})")
-                            self.rules.append({"re": pat, "repl": d[4] if has_r else None, "maps": mrefs})
+                            self.helpers[d[7]] = (re.compile(_posix_re(d[2])), d.get(4, ""))
                         except re.error:
                             pass
+                elif fn == 4 and wt == 2:
+                    for k, t, v in parse_pb(val):
+                        if k == 1 and t == 2:
+                            for sk, st, sv in parse_pb(v):
+                                if sk == 2 and st == 2:
+                                    d = {rk: safe_str(rv) for rk, rt, rv in parse_pb(sv) if rt == 2}
+                                    try:
+                                        pat_s = f"(?:{_posix_re(d.get(1, ''))})({_posix_re(d.get(2, ''))})(?:{_posix_re(d.get(3, ''))})"
+                                        self.skip_pats.append(re.compile(pat_s))
+                                    except re.error:
+                                        pass
+                        elif k == 2 and t == 2:
+                            d, mrefs, has_r = {}, [], False
+                            for rk, rt, rv in parse_pb(v):
+                                if rt == 2 and rk in (1, 2, 3, 4):
+                                    d[rk] = safe_str(rv)
+                                    if rk == 4:
+                                        has_r = True
+                                elif rk == 6 and rt == 2:
+                                    mrefs.extend(safe_str(mv) for _mk, mt, mv in parse_pb(rv) if mt == 2)
+                            try:
+                                pat = re.compile(f"({_posix_re(d.get(1, ''))})({_posix_re(d.get(2, ''))})({_posix_re(d.get(3, ''))})")
+                                self.rules.append({"re": pat, "repl": d[4] if has_r else None, "maps": mrefs})
+                            except re.error:
+                                pass
 
     def rewrite(self, text: str) -> str:
         for k, v in self.punct_map.items():
@@ -1726,11 +1742,13 @@ class RomanNumeralClassifier:
         "chapter", "part", "act", "scene", "book", "phase", "tier", "type", "level",
         "war", "grade", "henry", "king", "queen", "pope", "louis", "george", "charles",
         "edward", "john", "paul", "peter", "james", "world",
+        "hoofdstuk", "deel", "akte", "wereldoorlog", "koning", "koningin", "paus", "willem",
     })
     _ORD_PREV = frozenset({
         "king", "queen", "prince", "princess", "emperor", "pope", "henry", "louis",
         "george", "charles", "edward", "elizabeth", "john", "paul", "benedict",
-        "francis", "gregory", "leo", "pius",
+        "francis", "gregory", "leo", "pius", "koning", "koningin", "prins", "prinses",
+        "keizer", "paus", "willem", "hendrik", "karel", "lodewijk", "beatrix", "juliana",
     })
 
     def __init__(self, far_path: Path | None, ctx_path: Path | None):
@@ -1826,12 +1844,34 @@ _MONTH_ABBR = {
     "sep": 9, "sept": 9, "oct": 10, "nov": 11, "dec": 12, "january": 1, "february": 2,
     "march": 3, "april": 4, "june": 6, "july": 7, "august": 8, "september": 9,
     "october": 10, "november": 11, "december": 12,
+    "januari": 1, "februari": 2, "maart": 3, "mei": 5, "juni": 6, "juli": 7,
+    "augustus": 8, "oktober": 10, "mrt": 3, "okt": 10,
+}
+
+# Dutch tables
+_ONES_NL = [
+    "nul", "een", "twee", "drie", "vier", "vijf", "zes", "zeven", "acht", "negen",
+    "tien", "elf", "twaalf", "dertien", "veertien", "vijftien", "zestien",
+    "zeventien", "achttien", "negentien",
+]
+_TENS_NL = ["", "", "twintig", "dertig", "veertig", "vijftig", "zestig", "zeventig", "tachtig", "negentig"]
+_SCALES_NL = [(10**12, "biljoen"), (10**9, "miljard"), (10**6, "miljoen"), (10**3, "duizend")]
+_MONTHS_NL = {
+    1: "januari", 2: "februari", 3: "maart", 4: "april", 5: "mei", 6: "juni",
+    7: "juli", 8: "augustus", 9: "september", 10: "oktober", 11: "november", 12: "december",
 }
 _CURR = {
     "$": ("dollar", "dollars", "cent", "cents"),
     "US$": ("dollar", "dollars", "cent", "cents"),
     "\u20ac": ("euro", "euros", "cent", "cents"),
     "\u00a3": ("pound", "pounds", "penny", "pence"),
+    "\u00a5": ("yen", "yen", "sen", "sen"),
+}
+_CURR_NL = {
+    "$": ("dollar", "dollar", "cent", "cent"),
+    "US$": ("dollar", "dollar", "cent", "cent"),
+    "\u20ac": ("euro", "euro", "cent", "cent"),
+    "\u00a3": ("pond", "pond", "penny", "pence"),
     "\u00a5": ("yen", "yen", "sen", "sen"),
 }
 _UNITS = {
@@ -1851,6 +1891,21 @@ _UNITS = {
     "\u00b0c": ("degree celsius", "degrees celsius"),
     "\u00b0": ("degree", "degrees"), "%": ("percent", "percent"),
 }
+_UNITS_NL = {
+    "kg": ("kilogram", "kilogram"), "g": ("gram", "gram"), "mg": ("milligram", "milligram"),
+    "km": ("kilometer", "kilometer"), "m": ("meter", "meter"), "cm": ("centimeter", "centimeter"),
+    "mm": ("millimeter", "millimeter"), "l": ("liter", "liter"), "ml": ("milliliter", "milliliter"),
+    "hz": ("hertz", "hertz"), "khz": ("kilohertz", "kilohertz"), "mhz": ("megahertz", "megahertz"),
+    "ghz": ("gigahertz", "gigahertz"), "ms": ("milliseconde", "milliseconden"),
+    "s": ("seconde", "seconden"), "sec": ("seconde", "seconden"),
+    "min": ("minuut", "minuten"), "uur": ("uur", "uur"),
+    "km/h": ("kilometer per uur", "kilometer per uur"), "km/u": ("kilometer per uur", "kilometer per uur"),
+    "kb": ("kilobyte", "kilobyte"), "mb": ("megabyte", "megabyte"),
+    "gb": ("gigabyte", "gigabyte"), "tb": ("terabyte", "terabyte"),
+    "\u00b0f": ("graad fahrenheit", "graden fahrenheit"),
+    "\u00b0c": ("graad celsius", "graden celsius"),
+    "\u00b0": ("graad", "graden"), "%": ("procent", "procent"),
+}
 _ABBREVS = {
     "dr.": ["doctor"], "mr.": ["mister"], "mrs.": ["missus"], "ms.": ["miz"],
     "prof.": ["professor"], "sr.": ["senior"], "jr.": ["junior"], "ave.": ["avenue"],
@@ -1863,6 +1918,15 @@ _ABBREVS = {
     "vol.": ["volume"], "no.": ["number"], "e.g.": ["for", "example"],
     "i.e.": ["that", "is"], "a.m.": ["a_letter", "m_letter"],
     "p.m.": ["p_letter", "m_letter"], "am": ["a_letter", "m_letter"], "pm": ["p_letter", "m_letter"],
+}
+_ABBREVS_NL = {
+    "dr.": ["dokter"], "mr.": ["meester"], "prof.": ["professor"], "ir.": ["ingenieur"],
+    "ing.": ["ingenieur"], "drs.": ["doctorandus"], "ds.": ["dominee"],
+    "nr.": ["nummer"], "no.": ["nummer"], "bv.": ["bijvoorbeeld"], "bijv.": ["bijvoorbeeld"],
+    "enz.": ["enzovoort"], "ca.": ["circa"], "o.a.": ["onder", "andere"],
+    "m.n.": ["met", "name"], "d.w.z.": ["dat", "wil", "zeggen"],
+    "m.b.v.": ["met", "behulp", "van"], "a.u.b.": ["alstublieft"],
+    "vs.": ["versus"], "fig.": ["figuur"], "blz.": ["bladzijde"], "pag.": ["pagina"],
 }
 
 
@@ -1884,6 +1948,31 @@ def _int_to_words(n: int) -> list[str]:
     return [_ONES[int(c)] for c in str(n)]
 
 
+def _int_to_words_nl(n: int) -> list[str]:
+    if n < 0:
+        return ["min"] + _int_to_words_nl(-n)
+    if n == 1:
+        return ["een_number"]
+    if n < 20:
+        return [_ONES_NL[n]]
+    if n < 100:
+        q, r = divmod(n, 10)
+        if r == 0:
+            return [_TENS_NL[q]]
+        join = "\u00ebn" if r in (2, 3) else "en"
+        return [f"{_ONES_NL[r]}{join}{_TENS_NL[q]}"]
+    if n < 1000:
+        q, r = divmod(n, 100)
+        head = ["honderd"] if q == 1 else [_ONES_NL[q], "honderd"]
+        return head + (_int_to_words_nl(r) if r else [])
+    for val, name in _SCALES_NL:
+        if n >= val:
+            q, r = divmod(n, val)
+            head = [name] if (val == 1000 and q == 1) else (_int_to_words_nl(q) + [name])
+            return head + (_int_to_words_nl(r) if r else [])
+    return [_ONES_NL[int(c)] for c in str(n)]
+
+
 def _int_to_ordinal(n: int) -> list[str]:
     if n < 20:
         return [_ORD1[n]]
@@ -1900,7 +1989,31 @@ def _int_to_ordinal(n: int) -> list[str]:
     return _int_to_words(n)
 
 
-def _year_to_words(y: int) -> list[str]:
+def _int_to_ordinal_nl(n: int) -> list[str]:
+    if n == 0:
+        return ["nulde"]
+    if n == 1:
+        return ["eerste"]
+    if n == 2:
+        return ["tweede"]
+    if n == 3:
+        return ["derde"]
+    if n == 8:
+        return ["achtste"]
+    ws = _int_to_words_nl(n)
+    last = ws[-1]
+    if last == "een_number":
+        last = "een"
+    ws[-1] = last + ("de" if (n % 100) < 20 else "ste")
+    return ws
+
+
+def _year_to_words(y: int, lang: str = "en") -> list[str]:
+    if lang == "nl":
+        if 1100 <= y <= 1999:
+            hi, lo = divmod(y, 100)
+            return _int_to_words_nl(hi) + ["honderd"] + (_int_to_words_nl(lo) if lo else [])
+        return _int_to_words_nl(y)
     if 1100 <= y <= 1999 or 2010 <= y <= 2099:
         hi, lo = divmod(y, 100)
         if lo == 0:
@@ -1911,7 +2024,12 @@ def _year_to_words(y: int) -> list[str]:
     return _int_to_words(y)
 
 
-def _digits_to_words(s: str, zero_oh: bool = True) -> list[str]:
+def _digits_to_words(s: str, zero_oh: bool = True, lang: str = "en") -> list[str]:
+    if lang == "nl":
+        return [
+            _ONES_NL[int(c)] if c.isdigit() else f"{c.lower()}_letter"
+            for c in s if c.isalnum()
+        ]
     return [
         ("o_letter" if zero_oh else "zero") if c == "0" else (_ONES[int(c)] if c.isdigit() else f"{c.lower()}_letter")
         for c in s if c.isalnum()
@@ -1920,16 +2038,20 @@ def _digits_to_words(s: str, zero_oh: bool = True) -> list[str]:
 
 class VerbalizeGrm:
     def __init__(self, far_path: Path | None, spec_path: Path | None,
-                 textnorm_params: dict | None = None, pronounce_far: Path | None = None):
+                 textnorm_params: dict | None = None, pronounce_far: Path | None = None,
+                 lang: str = "en"):
         self.fsts = read_stlist_far(far_path, skip_vector=True) if (far_path and far_path.exists()) else {}
         self.all_fst = self.fsts.get("ALL")
         self.pronounce_fsts = read_stlist_far(pronounce_far, skip_vector=True) if (pronounce_far and pronounce_far.exists()) else {}
         self.textnorm_params = textnorm_params or {}
+        self.lang = lang
 
     def verbalize(self, cls: str, data: dict) -> list[str]:
+        if self.lang == "nl":
+            return self._verbalize_nl(cls, data)
         if cls == "cardinal":
             n = int(data["val"])
-            return _year_to_words(n) if data.get("is_year") else _int_to_words(n)
+            return _year_to_words(n, "en") if data.get("is_year") else _int_to_words(n)
         if cls == "ordinal":
             return _int_to_ordinal(int(data["val"]))
         if cls == "decimal":
@@ -1941,7 +2063,7 @@ class VerbalizeGrm:
             out = (["minus"] if neg else []) + (_int_to_words(int(ip)) if ip else [])
             if fp:
                 zero_oh = "DECIMAL_ZERO" not in self.textnorm_params.get("verbalizer_opts", [])
-                out += ["point"] + _digits_to_words(fp, zero_oh)
+                out += ["point"] + _digits_to_words(fp, zero_oh, "en")
             return out
         if cls == "fraction":
             out = (_int_to_words(int(data["whole"])) + ["and"]) if data.get("whole") else []
@@ -1982,7 +2104,7 @@ class VerbalizeGrm:
             if data.get("day"):
                 out.extend(_int_to_ordinal(int(data["day"])))
             if data.get("year"):
-                out.extend(_year_to_words(int(data["year"])))
+                out.extend(_year_to_words(int(data["year"]), "en"))
             return out
         if cls == "time":
             h, mn = int(data["hour"]), int(data["minute"])
@@ -2009,11 +2131,92 @@ class VerbalizeGrm:
             val = float(nd.get("raw", nd.get("val", 0)))
             return nw + (sg if val == 1.0 else pl).split()
         if cls == "telephone":
-            return [w for pt in re.split(r"[^0-9]+", data["raw"]) if pt for w in _digits_to_words(pt, True)]
+            return [w for pt in re.split(r"[^0-9]+", data["raw"]) if pt for w in _digits_to_words(pt, True, "en")]
         if cls == "electronic":
             s = re.sub(r"^https?://", "", data["raw"])
             mp = {".": "dot", "@": "at", "/": "slash", "-": "dash", "_": "underscore", ":": "colon"}
             return [mp[c] if c in mp else (_ONES[int(c)] if c.isdigit() else c.lower()) for c in s if c in mp or c.isalnum()]
+        if cls == "letters":
+            return [f"{c.lower()}_letter" for c in data["raw"] if c.isalpha()]
+        return [data.get("raw", "")]
+
+    def _verbalize_nl(self, cls: str, data: dict) -> list[str]:
+        if cls == "cardinal":
+            n = int(data["val"])
+            return _year_to_words(n, "nl") if data.get("is_year") else _int_to_words_nl(n)
+        if cls == "ordinal":
+            return _int_to_ordinal_nl(int(data["val"]))
+        if cls == "decimal":
+            s = data["raw"].replace(",", ".")
+            neg = s.startswith("-")
+            if neg:
+                s = s[1:]
+            ip, fp = s.split(".", 1) if "." in s else (s, "")
+            out = (["min"] if neg else []) + (_int_to_words_nl(int(ip)) if ip else [])
+            if fp:
+                out += ["komma"] + (_int_to_words_nl(int(fp)) if (len(fp) == 2 and not fp.startswith("0")) else _digits_to_words(fp, False, "nl"))
+            return out
+        if cls == "fraction":
+            out = (_int_to_words_nl(int(data["whole"])) + ["en"]) if data.get("whole") else []
+            num, den = int(data["num"]), int(data["den"])
+            out.extend(_int_to_words_nl(num))
+            if den == 2:
+                out.append("half" if num == 1 else "halve")
+            elif den == 4:
+                out.append("kwart")
+            else:
+                out.extend(_int_to_ordinal_nl(den))
+            return out
+        if cls == "money":
+            amt_s, suf = data["amount"].replace(",", "."), data.get("scale", "")
+            sgu, plu, sgc, plc = _CURR_NL.get(data["currency"], ("dollar", "dollar", "cent", "cent"))
+            if suf:
+                sw = {"k": "duizend", "m": "miljoen", "b": "miljard", "t": "biljoen"}[suf.lower()]
+                aw = self._verbalize_nl("decimal", {"raw": amt_s}) if "." in amt_s else _int_to_words_nl(int(amt_s))
+                return aw + [sw, plu]
+            if "." in amt_s:
+                ips, fps = amt_s.split(".", 1)
+                dv, cv = int(ips or 0), int((fps[:2].ljust(2, "0")) or 0)
+                out = (_int_to_words_nl(dv) + [sgu if dv == 1 else plu]) if (dv > 0 or cv == 0) else []
+                if cv > 0:
+                    if dv > 0:
+                        out.append("en")
+                    out.extend(_int_to_words_nl(cv) + [sgc if cv == 1 else plc])
+                return out
+            dv = int(amt_s)
+            return _int_to_words_nl(dv) + [sgu if dv == 1 else plu]
+        if cls == "date":
+            out = []
+            if data.get("day"):
+                out.extend(_int_to_words_nl(int(data["day"])))
+            if data.get("month"):
+                out.append(_MONTHS_NL.get(int(data["month"]), str(data["month"])))
+            if data.get("year"):
+                out.extend(_year_to_words(int(data["year"]), "nl"))
+            return out
+        if cls == "time":
+            h, mn = int(data["hour"]), int(data["minute"])
+            out = _int_to_words_nl(h) + ["uur"]
+            if mn > 0:
+                if mn < 10:
+                    out.extend(["nul", _ONES_NL[mn]])
+                else:
+                    out.extend(_int_to_words_nl(mn))
+            return out
+        if cls == "measure":
+            nc, nd, unit = data["num_cls"], data["num_data"], data["unit"].lower()
+            sg, pl = _UNITS_NL.get(unit, (unit, unit))
+            nw = self._verbalize_nl(nc, nd)
+            if nc == "fraction":
+                return nw + ["van", "een", sg]
+            val = float(str(nd.get("raw", nd.get("val", 0))).replace(",", "."))
+            return nw + (sg if val == 1.0 else pl).split()
+        if cls == "telephone":
+            return [w for pt in re.split(r"[^0-9]+", data["raw"]) if pt for w in _digits_to_words(pt, False, "nl")]
+        if cls == "electronic":
+            s = re.sub(r"^https?://", "", data["raw"])
+            mp = {".": "punt", "@": "at", "/": "slash", "-": "streepje", "_": "underscore", ":": "dubbelepunt"}
+            return [mp[c] if c in mp else (_ONES_NL[int(c)] if c.isdigit() else c.lower()) for c in s if c in mp or c.isalnum()]
         if cls == "letters":
             return [f"{c.lower()}_letter" for c in data["raw"] if c.isalpha()]
         return [data.get("raw", "")]
@@ -2024,40 +2227,46 @@ class SemioticNormalizer:
         r"(?P<electronic>(?:https?://[^\s]+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}))"
         r"|(?P<telephone>(?:\(\d{3}\)\s*|\b\d{3}-)\d{3}-\d{4}\b)"
         r"|(?P<date_iso>\b\d{4}-\d{1,2}-\d{1,2}\b)"
+        r"|(?P<date_dmy>\b\d{1,2}-\d{1,2}-\d{4}\b)"
         r"|(?P<date_mdy>\b\d{1,2}/\d{1,2}/\d{2,4}\b)"
         r"|(?P<time>\b\d{1,2}:\d{2}(?:\s*(?:a\.?m\.?|p\.?m\.?))?\b)"
-        r"|(?P<money>(?:US\$|[$€£¥])\s*(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?[kKmMbBtT]?\b)"
-        r"|(?P<measure>(?:\d+\s+\d+/\d+|\d+/\d+|-?\d+(?:\.\d+)?)\s*(?:km/h|kHz|MHz|GHz|Hz|kg|mg|km|cm|mm|mi|yd|ft|in|lbs|lb|oz|ml|mph|KB|MB|GB|TB|ms|sec|min|hrs|hr|°F|°C|°|%|[gmls])(?![A-Za-z]))"
+        r"|(?P<money>(?:US\$|[$€£¥])\s*(?:\d{1,3}(?:[.,]\d{3})+|\d+)(?:[.,]\d+)?[kKmMbBtT]?\b)"
+        r"|(?P<measure>(?:\d+\s+\d+/\d+|\d+/\d+|-?\d+(?:[.,]\d+)?)\s*(?:km/h|km/u|kHz|MHz|GHz|Hz|kg|mg|km|cm|mm|mi|yd|ft|in|lbs|lb|oz|ml|mph|KB|MB|GB|TB|ms|sec|min|hrs|hr|uur|°F|°C|°|%|[gmls])(?![A-Za-z\u00C0-\u024F]))"
         r"|(?P<mixed_frac>\b\d+\s+\d+/\d+\b)"
         r"|(?P<frac>\b\d+/\d+\b)"
-        r"|(?P<decimal>(?:-?\d+\.\d+|\.\d+))"
-        r"|(?P<ordinal>\b\d+(?:st|nd|rd|th)\b)"
+        r"|(?P<decimal>(?:-?\d+[.,]\d+|\.\d+))"
+        r"|(?P<ordinal>\b\d+(?:st|nd|rd|th|ste|de|e)\b)"
         r"|(?P<cardinal>(?:-?\b\d{1,3}(?:,\d{3})+\b|-?\b\d+\b))"
-        r"|(?P<abbrev>\b(?:[A-Za-z]{1,6}\.(?:[A-Za-z]\.)*|[A-Z]\.(?:[A-Z]\.)+))"
-        r"|(?P<word>[A-Za-z0-9]+(?:[-'][A-Za-z0-9]+)*)"
+        r"|(?P<abbrev>\b(?:[A-Za-z\u00C0-\u024F]{1,6}\.(?:[A-Za-z\u00C0-\u024F]\.)*|[A-Z]\.(?:[A-Z]\.)+))"
+        r"|(?P<word>'?[A-Za-z\u00C0-\u024F0-9]+(?:[-'][A-Za-z\u00C0-\u024F0-9]+)*)"
         r"|(?P<punct>\.\.\.|---|--|[.,!?;:\"'\u2014\u2026#@&+=*/])",
         re.I,
     )
-    _MEAS_RE = re.compile(r"^\s*(\d+\s+\d+/\d+|\d+/\d+|-?\d+(?:\.\d+)?)\s*(.+?)\s*$")
+    _MEAS_RE = re.compile(r"^\s*(\d+\s+\d+/\d+|\d+/\d+|-?\d+(?:[.,]\d+)?)\s*(.+?)\s*$")
 
     def __init__(self, rewriter: RegexpRewriter, roman: RomanNumeralClassifier,
-                 verbalizer: VerbalizeGrm, hlex: HamlexLexicon | None):
+                 verbalizer: VerbalizeGrm, hlex: HamlexLexicon | None, lang: str = "en"):
         self.rewriter = rewriter
         self.roman = roman
         self.verbalizer = verbalizer
         self.hlex = hlex
+        self.lang = lang
 
     def normalize(self, text: str) -> list[dict]:
         rw = self.rewriter.rewrite(text)
         raw_items = [(m.lastgroup, m.group(0)) for m in self._TOK_RE.finditer(rw)]
         out = []
+        ab_tbl = _ABBREVS_NL if self.lang == "nl" else _ABBREVS
         for idx, (kind, tok) in enumerate(raw_items):
             pt = raw_items[idx - 1][1] if idx > 0 else ""
             nt = raw_items[idx + 1][1] if idx + 1 < len(raw_items) else ""
             if kind == "punct":
                 sym_map = {
-                    "&": ("and", "connector"), "@": ("at", "connector"),
-                    "+": ("plus", "connector"), "=": ("equals", "connector"), "#": ("#", "symbol"),
+                    "&": ("en" if self.lang == "nl" else "and", "connector"),
+                    "@": ("at", "connector"),
+                    "+": ("plus", "connector"),
+                    "=": ("is" if self.lang == "nl" else "equals", "connector"),
+                    "#": ("#", "symbol"),
                 }
                 if tok in sym_map:
                     out.append({"raw": tok, "words": [sym_map[tok][0]], "sem": sym_map[tok][1], "punct": None})
@@ -2071,15 +2280,19 @@ class SemioticNormalizer:
             elif kind == "date_iso":
                 y, mo, d = tok.split("-")
                 ws, sem = self.verbalizer.verbalize("date", {"month": mo, "day": d, "year": y}), "date"
+            elif kind == "date_dmy":
+                d, mo, y = tok.split("-")
+                ws, sem = self.verbalizer.verbalize("date", {"month": mo, "day": d, "year": y}), "date"
             elif kind == "date_mdy":
-                mo, d, y = tok.split("/")
+                p0, p1, y = tok.split("/")
+                mo, d = (p1, p0) if self.lang == "nl" else (p0, p1)
                 yi = int(y) + (2000 if len(y) == 2 and int(y) < 50 else (1900 if len(y) == 2 else 0))
                 ws, sem = self.verbalizer.verbalize("date", {"month": mo, "day": d, "year": yi}), "date"
             elif kind == "time":
                 tm = re.match(r"(\d{1,2}):(\d{2})\s*(.*)", tok)
                 ws, sem = self.verbalizer.verbalize("time", {"hour": tm.group(1), "minute": tm.group(2), "period": tm.group(3)}), "time"
             elif kind == "money":
-                mm = re.match(r"(US\$|[$€£¥])\s*([0-9,]+(?:\.[0-9]+)?)([kKmMbBtT]?)", tok)
+                mm = re.match(r"(US\$|[$€£¥])\s*([0-9.,]+)([kKmMbBtT]?)", tok)
                 ws, sem = self.verbalizer.verbalize("money", {"currency": mm.group(1), "amount": mm.group(2), "scale": mm.group(3)}), "money"
             elif kind == "measure":
                 um = self._MEAS_RE.match(tok)
@@ -2092,7 +2305,7 @@ class SemioticNormalizer:
                     else:
                         nu, de = np_.split("/")
                         nc, nd = "fraction", {"num": nu, "den": de}
-                elif "." in np_:
+                elif "." in np_ or "," in np_:
                     nc, nd = "decimal", {"raw": np_}
                 else:
                     nc, nd = "cardinal", {"val": int(np_)}
@@ -2105,24 +2318,33 @@ class SemioticNormalizer:
                 nu, de = tok.split("/")
                 ws, sem = self.verbalizer.verbalize("fraction", {"num": nu, "den": de}), "fraction"
             elif kind == "decimal":
-                ws, sem = self.verbalizer.verbalize("decimal", {"raw": tok}), "decimal"
+                if "," in tok and self.lang != "nl" and re.fullmatch(r"-?\d{1,3},\d{3}", tok):
+                    ws, sem = self.verbalizer.verbalize("cardinal", {"val": int(tok.replace(",", ""))}), "cardinal"
+                else:
+                    ws, sem = self.verbalizer.verbalize("decimal", {"raw": tok}), "decimal"
             elif kind == "ordinal":
-                ws, sem = self.verbalizer.verbalize("ordinal", {"val": int(re.match(r"\d+", tok).group(0))}), "ordinal"
+                if self.lang != "nl" and tok.lower().endswith(("e", "de", "ste")):
+                    ws, sem = [tok], "word"
+                elif self.lang == "nl" and tok.lower().endswith(("st", "nd", "rd", "th")):
+                    ws, sem = [tok], "word"
+                else:
+                    ws, sem = self.verbalizer.verbalize("ordinal", {"val": int(re.match(r"\d+", tok).group(0))}), "ordinal"
             elif kind == "cardinal":
                 val = int(tok.replace(",", ""))
-                iy = (1800 <= val <= 2099) and (pt.lower() in ("in", "since", "until", "from", "by", "year") or pt.lower() in _MONTH_ABBR)
+                iy = (1800 <= val <= 2099) and (pt.lower() in ("in", "since", "until", "from", "by", "year", "jaar", "sinds", "vanaf", "tot") or pt.lower() in _MONTH_ABBR)
                 ws, sem = self.verbalizer.verbalize("cardinal", {"val": val, "is_year": iy}), "cardinal"
             elif kind == "abbrev":
                 tl = tok.lower()
-                if tl == "st.":
+                if tl == "st." and self.lang == "en":
                     ws, sem = [("street" if (pt[:1].isupper() and not nt[:1].isupper()) else "saint")], "abbreviation"
-                elif tl in _ABBREVS:
-                    ws, sem = list(_ABBREVS[tl]), "abbreviation"
+                elif tl in ab_tbl:
+                    ws, sem = list(ab_tbl[tl]), "abbreviation"
                 elif re.fullmatch(r"(?:[A-Za-z]\.){2,}", tok):
                     ws, sem = self.verbalizer.verbalize("letters", {"raw": tok.replace(".", "")}), "letters"
                 else:
                     base = tok.rstrip(".")
-                    ws, sem = ([_MONTHS[_MONTH_ABBR[base.lower()]]], "date") if base.lower() in _MONTH_ABBR else ([base], "word")
+                    mtbl = _MONTHS_NL if self.lang == "nl" else _MONTHS
+                    ws, sem = ([mtbl[_MONTH_ABBR[base.lower()]]], "date") if base.lower() in _MONTH_ABBR else ([base], "word")
                     out.append({"raw": tok, "words": ws, "sem": sem, "punct": "." if idx == len(raw_items) - 1 else None})
                     continue
             else:
@@ -2222,8 +2444,8 @@ class SentenceBoundarySplitter:
 
 
 class AffixWordSplitter:
-    def __init__(self, far_path: Path, params_path: Path, hlex: HamlexLexicon, phonology: dict):
-        self.fsts = read_stlist_far(far_path, skip_vector=True)
+    def __init__(self, far_path: Path | None, params_path: Path, hlex: HamlexLexicon, phonology: dict):
+        self.fsts = read_stlist_far(far_path, skip_vector=True) if (far_path and far_path.exists()) else {}
         self.hlex, self.phonology, self.rules = hlex, phonology, []
         for fn, wt, val in parse_pb(params_path.read_bytes()):
             if fn == 1 and wt == 2:
@@ -2279,12 +2501,29 @@ class AffixWordSplitter:
                     parts.append(p)
         return " ".join(parts)
 
-    def pronounce(self, word: str, depth: int = 0):
+    def pronounce(self, word: str, depth: int = 0, g2p=None):
         if depth > 1:
             return None
         for r in self.rules:
             sfx = r["affix"]
-            if not r["is_suffix"] or not word.endswith(sfx) or len(word) <= len(sfx):
+            if not r["is_suffix"]:
+                pfx = sfx.rstrip()
+                if not pfx or not word.startswith(pfx) or len(word) <= len(pfx):
+                    continue
+                stem = word[len(pfx):]
+                res = self.hlex.lookup(stem)
+                if res is not None:
+                    bsyls, bmeta, tag = res["lists"][0][0], res["meta"], f"prefix({pfx}+{stem})"
+                elif g2p is not None and (gs := g2p.pronounce(stem)):
+                    bsyls, bmeta, tag = gs, {}, f"prefix({pfx}+g2p:{stem})"
+                else:
+                    continue
+                out = [(list(phs), st) for phs, st in bsyls]
+                if r["pron"] and out:
+                    p_phs = [sym.rstrip('"-') for sym in r["pron"].replace(".", " ").split() if sym]
+                    out[0] = (p_phs + out[0][0], out[0][1])
+                return out, bmeta, tag
+            if not word.endswith(sfx) or len(word) <= len(sfx):
                 continue
             raw_stem, rtype = word[:-len(sfx)], r["type"]
             sp_fst = self.fsts.get(f"{rtype}_SPELLING") if rtype else None
@@ -2296,7 +2535,7 @@ class AffixWordSplitter:
                 if res is not None:
                     bsyls, bmeta, tag = res["lists"][0][0], res["meta"], f"affix({stem}+{sfx})"
                 else:
-                    sub = self.pronounce(stem, depth + 1)
+                    sub = self.pronounce(stem, depth + 1, g2p)
                     if sub is None:
                         continue
                     bsyls, bmeta, s_tag = sub
@@ -2604,7 +2843,7 @@ class G2pFstDecoder:
 
 
 # ---------------------------------------------------------------------------
-# Pack-Driven Config & Declarative Model Loader (Zero Hardcoding)
+# Pack-Driven Config & Declarative Model Loader
 # ---------------------------------------------------------------------------
 class PackConfig:
     def __init__(self, pack_dir: Path):
@@ -2620,17 +2859,22 @@ class PackConfig:
         self._load_engine_cfg()
         self._load_tn_params()
         self._load_chive()
+        self.lang = pack_dir.name.split("-", 1)[0].lower()
 
     def res(self, name: str, fb: str | None = None) -> Path | None:
-        if name in self.resources and self.resources[name].exists():
+        if name in self.resources and self.resources[name].is_file():
             return self.resources[name]
-        return (self.pack_dir / fb) if (fb and (self.pack_dir / fb).exists()) else None
+        if fb:
+            cands = sorted(self.pack_dir.glob(fb))
+            if cands:
+                return cands[0]
+        return None
 
     def _load_pipelines(self):
-        pp = next((p for p in sorted(self.pack_dir.glob("*.pipeline.pb")) if "backend" not in p.name), None)
-        if pp is None:
-            pp = self.pack_dir / "pipeline.pb"
-        if pp.exists():
+        p_cands = [p for p in sorted(self.pack_dir.glob("*.pipeline.pb")) if "backend" not in p.name]
+        if (self.pack_dir / "pipeline.pb").exists():
+            p_cands.append(self.pack_dir / "pipeline.pb")
+        for pp in p_cands:
             for fn, wt, val in parse_pb(pp.read_bytes()):
                 if fn == 1 and wt == 2:
                     d = {k: safe_str(v) for k, t, v in parse_pb(val) if t == 2 and k in (1, 2)}
@@ -2647,17 +2891,18 @@ class PackConfig:
                 elif fn == 3 and wt == 2:
                     rn = next((safe_str(v) for k, t, v in parse_pb(val) if k == 1 and t == 2), "")
                     rp = next((bytes(v) for k, t, v in parse_pb(val) if k == 3 and t == 2), b"")
-                    if rp:
-                        for m in re.finditer(rb"[A-Za-z0-9_.-]+\.(?:pb|bin|fb|far|fst|tflite)|en_morphology", rp):
-                            cand = self.pack_dir / m.group(0).decode("ascii")
-                            if cand.exists() and rn not in self.resources:
-                                self.resources[rn] = cand
-                        if rn == "audio_manipulation_params":
-                            for _ek, et, ev in parse_pb(rp):
-                                if et == 2:
-                                    for ak, at, av in parse_pb(ev):
-                                        if ak == 5 and at == 0:
-                                            self.mute_silences = bool(av)
+                    if not rp or not rn:
+                        continue
+                    for s in pb_strings(rp):
+                        cand = self.pack_dir / s
+                        if cand.is_file() and rn not in self.resources:
+                            self.resources[rn] = cand
+                    if rn == "audio_manipulation_params":
+                        for _ek, et, ev in parse_pb(rp):
+                            if et == 2:
+                                for ak, at, av in parse_pb(ev):
+                                    if ak == 5 and at == 0:
+                                        self.mute_silences = bool(av)
         bpt = self.pack_dir / "backend_pipeline.textproto"
         if bpt.exists():
             txt = bpt.read_text(encoding="utf-8", errors="replace")
@@ -2695,7 +2940,7 @@ class PackConfig:
                             self.n_vuv = cnt
 
     def _load_engine_cfg(self):
-        ep = self.res("engine_config") or next(iter(sorted(self.pack_dir.glob("engine_config_*.pb"))), None)
+        ep = self.res("engine_config", "engine_config_*.pb")
         if ep:
             for fn, wt, val in parse_pb(ep.read_bytes()):
                 if fn == 5 and wt == 2:
@@ -2712,7 +2957,7 @@ class PackConfig:
                                     self.drc_type = int(vv)
 
     def _load_tn_params(self):
-        if tp := self.res("textnorm_params", "textnorm_params_embedded_en_us.pb"):
+        if tp := self.res("textnorm_params", "textnorm_params_*.pb"):
             for fn, wt, val in parse_pb(tp.read_bytes()):
                 if fn == 3 and wt == 2:
                     self.textnorm_params["verbalizer_opts"].extend(
@@ -2729,21 +2974,42 @@ class PackConfig:
         if not cp.exists():
             return
         for fn, wt, val in parse_pb(cp.read_bytes()):
-            if wt == 2 and fn in (12, 13, 14, 19, 21, 22):
-                items = []
-                for _sf, swt, sv in parse_pb(val):
-                    if swt == 2:
-                        nm = next((safe_str(x3) for x1, x2, x3 in parse_pb(sv) if x1 == 1 and x2 == 2), "")
-                        dm = next((x3 for x1, x2, x3 in parse_pb(sv) if x1 == 2 and x2 == 0), 0)
-                        if nm:
-                            items.append((nm, dm))
-                        else:
-                            for _s1, s2, s3 in parse_pb(sv):
-                                if s2 == 2:
-                                    subn = next((safe_str(y3) for y1, y2, y3 in parse_pb(s3) if y1 == 1 and y2 == 2), "")
-                                    if subn:
-                                        items.append((subn, 0))
-                self.chive_names[f"f{fn}"] = items
+            if wt != 2:
+                continue
+            if fn == 12:
+                for sf, swt, sv in parse_pb(val):
+                    if sf == 1 and swt == 2:
+                        if nm := next((safe_str(v) for k, t, v in parse_pb(sv) if k == 1 and t == 2), ""):
+                            self.chive_names["acoustic_out"] = nm
+            elif fn == 13:
+                for sf, swt, sv in parse_pb(val):
+                    if sf == 2 and swt == 2:
+                        if nm := next((safe_str(v) for k, t, v in parse_pb(sv) if k == 1 and t == 2), ""):
+                            self.chive_names["dur_sec_out"] = nm
+            elif fn == 14:
+                items = [sv for _sf, swt, sv in parse_pb(val) if swt == 2]
+                keys = [("word_starts", "word_ends"), ("syl_starts", "syl_ends"), ("ph_starts", "ph_ends")]
+                for idx, sv in enumerate(items[:3]):
+                    for k, t, vbytes in parse_pb(sv):
+                        if t == 2 and k in (1, 2):
+                            if nm := next((safe_str(v) for sk, st, v in parse_pb(vbytes) if sk == 1 and st == 2), ""):
+                                self.chive_names[keys[idx][k - 1]] = nm
+            elif fn == 19:
+                fmap = {2: "sentence", 3: "word", 4: "syllable", 5: "phoneme"}
+                for sf, swt, sv in parse_pb(val):
+                    if sf in fmap and swt == 2:
+                        if nm := next((safe_str(v) for k, t, v in parse_pb(sv) if k == 1 and t == 2), ""):
+                            self.chive_names[fmap[sf]] = nm
+            elif fn == 21:
+                for sf, swt, sv in parse_pb(val):
+                    if sf == 1 and swt == 2:
+                        if nm := next((safe_str(v) for k, t, v in parse_pb(sv) if k == 1 and t == 2), ""):
+                            self.chive_names["style"] = nm
+            elif fn == 22:
+                for sf, swt, sv in parse_pb(val):
+                    if swt == 2 and sf in (1, 2):
+                        if nm := next((safe_str(v) for k, t, v in parse_pb(sv) if k == 1 and t == 2), ""):
+                            self.chive_names["dur_override" if sf == 1 else "dur_scale"] = nm
 
 
 class BurdockModel:
@@ -2760,32 +3026,39 @@ class BurdockModel:
         self.tensor_map = self._resolve_tensors()
         self.punct_norm_map = self._load_punct_pb()
         self.speakers = {k: v["output_gain"] for k, v in self.pack_cfg.speakers.items()}
-        self.phonology_spec = PhonologySpec(self.pack_cfg.res("phonology", "en_us_phonology.pb"))
+        self.phonology_spec = PhonologySpec(self.pack_cfg.res("phonology", "*_phonology.pb"))
         self.phonology = self.phonology_spec.phonemes
         self.phonology.setdefault("sil", {1: "sil", 10: 0})
         self.param_spec = self._load_params_pb()
         self.feature_layout = self._build_feature_layout()
 
-        self.hlex = HamlexLexicon(p) if (p := self.pack_cfg.res("lexicon", "en_us.hlex.bin")) else None
-        self.hcm = HomographClassifier(p) if (p := self.pack_cfg.res("homograph_classifier_model_resource", "homographs_model_en_us_embedded.bin")) else None
-        self.vsm = VariantSelector(p, self.pack_cfg.res("variant_overrides", "variant_overrides_en_us.pb")) if (p := self.pack_cfg.res("variant_selection_model_data_resource", "variant_selection_model_en_us_embedded.bin")) else None
-        self.g2p = G2pFstDecoder(p, self.phonology_spec) if (p := self.pack_cfg.res("learned_fst_g2p_mapper", "g2p_m3_syls0_stress0_en-US.fst")) else None
+        self.hlex = HamlexLexicon(p) if (p := self.pack_cfg.res("lexicon", "*.hlex.bin")) else None
+        if self.hlex is not None:
+            self.pack_cfg.lang = self.hlex.lang[:2]
+        self.hcm = HomographClassifier(p) if (p := self.pack_cfg.res("homograph_classifier_model_resource", "homographs_model_*.bin")) else None
+        self.vsm = VariantSelector(p, self.pack_cfg.res("variant_overrides", "variant_overrides_*.pb")) if (p := self.pack_cfg.res("variant_selection_model_data_resource", "variant_selection_model_*.bin")) else None
+        self.g2p = G2pFstDecoder(p, self.phonology_spec) if (p := self.pack_cfg.res("learned_fst_g2p_mapper", "g2p_*.fst")) else None
         self.sbm = SentenceBoundarySplitter(p) if (p := self.pack_cfg.res("sentence_boundary_model_resource", "sb_model.bin")) else None
-        af_f = self.pack_cfg.res("affix_word_splitter_grm", "affixes_en_us_android.far")
-        af_p = self.pack_cfg.res("affix_word_splitter", "affixes_params_en_us.pb")
-        self.affix = AffixWordSplitter(af_f, af_p, self.hlex, self.phonology) if (self.hlex and af_f and af_p) else None
-        self.morph_tagger = SaftMorphTagger(p) if (p := self.pack_cfg.res("analyze_morphology_saft_portable_algo", "en_morphology")) else None
-        self.disambiguator = DisambiguationClassifier(p, self.pack_cfg.res("homograph_mapping_grammar", "mapping_grammar_en.far")) if (p := self.pack_cfg.res("disambiguation_rules", "disambiguation_rules_en_us.pb")) else None
-        self.rewriter = RegexpRewriter(self.pack_cfg.res("rewrite_algo", "regexp_rewrite_embedded.pb"), self.punct_norm_map)
-        self.roman = RomanNumeralClassifier(self.pack_cfg.res("classify_roman_numerals_grm_fst", "roman_numeral_android.far"), self.pack_cfg.res("roman_numeral_context_words", "roman_numeral_contexts.pb"))
-        self.lettuce = LettuceModel(self.pack_cfg.res("lettuce_model_resource", "lettuce_model.fb"), self.pack_cfg.res("lettuce_node_generator", "lettuce_node_generator_params_embedded_us_runtime.pb"))
+        af_f = self.pack_cfg.res("affix_word_splitter_grm", "affixes_*.far")
+        af_p = self.pack_cfg.res("affix_word_splitter", "affixes_params_*.pb")
+        self.affix = AffixWordSplitter(af_f, af_p, self.hlex, self.phonology) if (self.hlex and af_p) else None
+        self.morph_tagger = SaftMorphTagger(p) if (p := self.pack_cfg.res("analyze_morphology_saft_portable_algo", "*_morphology")) else None
+        self.disambiguator = DisambiguationClassifier(p, self.pack_cfg.res("homograph_mapping_grammar", "mapping_grammar_*.far")) if (p := self.pack_cfg.res("disambiguation_rules", "disambiguation_rules_*.pb")) else None
+        rw_paths = []
+        for rp in (self.pack_cfg.res("rewrite_early_algo", "regexp_rewrite_early.pb"), self.pack_cfg.res("rewrite_algo", "regexp_rewrite*.pb")):
+            if rp and rp not in rw_paths:
+                rw_paths.append(rp)
+        self.rewriter = RegexpRewriter(rw_paths, self.punct_norm_map)
+        self.roman = RomanNumeralClassifier(self.pack_cfg.res("classify_roman_numerals_grm_fst", "roman_numeral*.far"), self.pack_cfg.res("roman_numeral_context_words", "roman_numeral_contexts.pb"))
+        self.lettuce = LettuceModel(self.pack_cfg.res("lettuce_model_resource", "lettuce_model.fb"), self.pack_cfg.res("lettuce_node_generator", "lettuce_node_generator_*.pb"))
         self.verbalizer = VerbalizeGrm(
-            self.pack_cfg.res("verbalize_grm_fst", "verbalize_embedded_android.far"),
-            self.pack_cfg.res("serialization_spec", "en_verbalize_spec.pb"),
+            self.pack_cfg.res("verbalize_grm_fst", "verbalize*.far"),
+            self.pack_cfg.res("serialization_spec", "*_verbalize_spec.pb"),
             self.pack_cfg.textnorm_params,
-            self.pack_cfg.res("compound_pronounce_grm_fst", "en_us_pronounce.far"),
+            self.pack_cfg.res("compound_pronounce_grm_fst", "*_pronounce.far"),
+            lang=self.pack_cfg.lang,
         )
-        self.normalizer = SemioticNormalizer(self.rewriter, self.roman, self.verbalizer, self.hlex)
+        self.normalizer = SemioticNormalizer(self.rewriter, self.roman, self.verbalizer, self.hlex, lang=self.pack_cfg.lang)
 
     def _load_constants(self):
         dm = {"FLOAT32": np.float32, "INT32": np.int32, "INT8": np.int8, "INT64": np.int64}
@@ -2805,23 +3078,33 @@ class BurdockModel:
     def _resolve_tensors(self) -> dict[str, int]:
         bn = {t["name"]: t["index"] for t in self.tensors_meta}
         ins, outs = self.sg["inputs"], self.sg["outputs"]
+        cn = self.pack_cfg.chive_names
+        dur_frm = next(
+            (op["outputs"][1] for op in self.sg["operators"]
+             if op["op"] == "CUSTOM:MODIFY_AND_ROUND_DURATIONS" and len(op["outputs"]) > 1),
+            95,
+        )
+        def g(k, fb):
+            nm = cn.get(k)
+            return bn[nm] if (nm and nm in bn) else fb
+
         return {
-            "word_starts": bn.get("Prepare/words/words_start_index:0", ins[0]),
-            "word_ends": bn.get("Prepare/words/words_max_end:0", ins[1]),
-            "syl_starts": bn.get("Prepare/syllables/syllables_start_index:0", ins[2]),
-            "syl_ends": bn.get("Prepare/syllables/syllables_max_end:0", ins[3]),
-            "ph_starts": bn.get("Prepare/phones/phones_start_index:0", ins[4]),
-            "ph_ends": bn.get("Prepare/phones/phones_max_end:0", ins[5]),
-            "sentence": bn.get("Prepare/sentence_linguistics_input_data:0", ins[6]),
-            "word": bn.get("Prepare/word_linguistics_input_data:0", ins[7]),
-            "style": bn.get("Prepare/sentence_embedding_placeholder_data:0", ins[8]),
-            "syllable": bn.get("Prepare/syllable_linguistics_input_data:0", ins[9]),
-            "phoneme": bn.get("Prepare/phoneme_linguistics_input_data:0", ins[10]),
-            "dur_override": bn.get("Prepare/phoneme_duration_input_data:0", ins[11]),
-            "dur_scale": bn.get("Prepare/phoneme_duration_scale_data:0", ins[12]),
-            "acoustic_out": bn.get("AfterBuild/Select:0", outs[-1]),
-            "dur_sec_out": bn.get("AfterBuild/Select_1:0", 94),
-            "dur_frames_out": 95,
+            "word_starts": g("word_starts", ins[0]),
+            "word_ends": g("word_ends", ins[1]),
+            "syl_starts": g("syl_starts", ins[2]),
+            "syl_ends": g("syl_ends", ins[3]),
+            "ph_starts": g("ph_starts", ins[4]),
+            "ph_ends": g("ph_ends", ins[5]),
+            "sentence": g("sentence", ins[6]),
+            "word": g("word", ins[7]),
+            "style": g("style", ins[8]),
+            "syllable": g("syllable", ins[9]),
+            "phoneme": g("phoneme", ins[10]),
+            "dur_override": g("dur_override", ins[11]),
+            "dur_scale": g("dur_scale", ins[12]),
+            "acoustic_out": g("acoustic_out", outs[-1]),
+            "dur_sec_out": g("dur_sec_out", outs[0] if len(outs) > 1 else 94),
+            "dur_frames_out": dur_frm,
         }
 
     def _load_punct_pb(self) -> dict[str, str]:
@@ -2887,7 +3170,7 @@ class BurdockModel:
 
 
 # ---------------------------------------------------------------------------
-# 84-Op NumPy Execution Engine for burdock_valerian_model
+# Multi-Op NumPy Execution Engine for burdock_valerian_model
 # ---------------------------------------------------------------------------
 def _sigmoid(x):
     return 1.0 / (1.0 + np.exp(-np.clip(x, -60.0, 60.0)))
@@ -2942,6 +3225,56 @@ def op_coarse_coding(lengths, k: int, pad: int, mode: str = "cosine", radius: fl
         out[cur:cur + L, 0, :] = feats.astype(np.float32)
         cur += L
     return out
+
+
+def op_cubic_interpolate(inp, resize_dims) -> np.ndarray:
+    """Eigen::SplineFitting<Eigen::Spline<float, 1, -1>>::Interpolate + evaluate."""
+    y = np.asarray(inp, dtype=np.float32).reshape(-1)
+    n, new_len = y.size, int(np.asarray(resize_dims).ravel()[0])
+    if n <= 1:
+        return np.full((new_len, 1, 1), y[0] if n == 1 else 0.0, dtype=np.float32)
+    deg = min(3, n - 1)
+    u = np.arange(n, dtype=np.float32) / np.float32(n - 1)
+    u[-1] = np.float32(1.0)
+    knots = np.zeros(n + deg + 1, dtype=np.float64)
+    knots[:deg + 1] = float(u[0])
+    knots[n:] = float(u[-1])
+    for j in range(1, n - deg):
+        knots[j + deg] = float(np.mean(u[j:j + deg]))
+
+    def basis(t: float):
+        if t <= knots[deg]:
+            s = deg
+        elif t >= knots[n]:
+            s = n - 1
+        else:
+            s = int(np.searchsorted(knots[deg:n + 1], t, side="right")) + deg - 1
+        N, left, right = np.zeros(deg + 1), np.zeros(deg + 1), np.zeros(deg + 1)
+        N[0] = 1.0
+        for j in range(1, deg + 1):
+            left[j] = t - knots[s + 1 - j]
+            right[j] = knots[s + j] - t
+            saved = 0.0
+            for r in range(j):
+                denom = right[r + 1] + left[j - r]
+                tmp = N[r] / denom if denom != 0.0 else 0.0
+                N[r] = saved + right[r + 1] * tmp
+                saved = left[j - r] * tmp
+            N[j] = saved
+        return s, N
+
+    A = np.zeros((n, n), dtype=np.float64)
+    for i in range(n):
+        s, N = basis(float(u[i]))
+        A[i, s - deg:s + 1] = N
+    ctrl = np.linalg.solve(A, y.astype(np.float64))
+    u_eval = np.array([1.0], np.float32) if new_len == 1 else (np.arange(new_len, dtype=np.float32) / np.float32(new_len - 1))
+    u_eval[-1] = np.float32(1.0)
+    out = np.empty(new_len, dtype=np.float32)
+    for j in range(new_len):
+        s, N = basis(float(u_eval[j]))
+        out[j] = float(N @ ctrl[s - deg:s + 1])
+    return out.reshape(new_len, 1, 1)
 
 
 def op_modify_and_round_durations(pred_sec, dur_ovr, dur_scl, fs_arr, p2s_arr):
@@ -3065,10 +3398,22 @@ def run_burdock_graph(model: BurdockModel, feed: dict[int, np.ndarray], coarse_m
             env[oi[0]] = np.sum(ins[0], axis=tuple(int(a) for a in np.asarray(ins[1]).ravel()), keepdims=bool(opts.get("KeepDims", False)))
         elif nm == "SHAPE":
             env[oi[0]] = np.array(ins[0].shape, dtype=np.int32)
+        elif nm == "SPLIT":
+            parts = np.split(ins[1], int(opts.get("NumSplits", len(oi))), axis=int(np.asarray(ins[0]).ravel()[0]))
+            for oid, p in zip(oi, parts):
+                env[oid] = p
         elif nm == "SPLIT_V":
             parts = np.split(ins[0], np.cumsum(np.asarray(ins[1], np.int64).ravel()[:-1]), axis=int(np.asarray(ins[2]).ravel()[0]))
             for oid, p in zip(oi, parts):
                 env[oid] = p
+        elif nm == "RESHAPE":
+            ns = opts["NewShape"] if "NewShape" in opts else [int(x) for x in np.asarray(ins[1]).ravel()]
+            env[oi[0]] = ins[0].reshape(tuple(ns))
+        elif nm == "RANGE":
+            st, lm, dl = [np.asarray(x).item() for x in ins[:3]]
+            env[oi[0]] = np.arange(st, lm, dl, dtype=ins[0].dtype)
+        elif nm == "CUSTOM:CUBIC_INTERPOLATE":
+            env[oi[0]] = op_cubic_interpolate(ins[0], ins[1])
         elif nm == "CUSTOM:UNROLL_BROADCAST_IDX":
             env[oi[0]] = op_unroll_broadcast_idx(ins)
         elif nm == "CUSTOM:COARSE_CODING":
@@ -3126,6 +3471,7 @@ def punctuation_name(tok: str) -> str:
         "!": "EXCLAIMATIONMARK", ":": "COLON", ";": "SEMICOLON", "?": "QUESTIONMARK", "PUNCT": "PUNCT",
     }.get(tok, "OTHER")
 
+
 IPA_TO_XSAMPA = {
     "\u0251": "A:", "\u0251\u02d0": "A:", "\u00e6": "{", "\u028c": "V", "\u0254": "O:", "\u0254\u02d0": "O:",
     "a\u028a": "aU", "a\u026a": "aI", "\u0259": "@", "\u025a": "@`", "\u025d": "@`", "\u025b": "E",
@@ -3145,7 +3491,11 @@ def _pronounce_token(m: BurdockModel, tok: str, canonical_id: str | None = None,
     cid = canonical_id or (tok if "_" in tok else None)
     if m.hlex is not None:
         if cid:
-            rl = m.hlex.lookup_with_label(lw, cid)
+            if not cid.lower().startswith(lw.lower() + "_") and cid.lower() != lw.lower():
+                cw = cid.split("_", 1)[0]
+                rl = m.hlex.lookup_with_label(cw, cid)
+            else:
+                rl = m.hlex.lookup_with_label(lw, cid)
             if rl is not None:
                 return rl[0], rl[1], f"hlex({cid})"
         res = m.hlex.lookup(lw)
@@ -3153,7 +3503,7 @@ def _pronounce_token(m: BurdockModel, tok: str, canonical_id: str | None = None,
             return res["lists"][0], res["meta"], "hlex"
 
     if use_affix and m.affix is not None:
-        af = m.affix.pronounce(lw)
+        af = m.affix.pronounce(lw, g2p=m.g2p if use_g2p else None)
         if af is not None:
             return [af[0]], af[1], af[2]
 
@@ -3161,6 +3511,10 @@ def _pronounce_token(m: BurdockModel, tok: str, canonical_id: str | None = None,
         syls = m.g2p.pronounce(lw)
         if syls:
             return [syls], {}, "g2p_fst"
+
+    if m.pack_cfg.lang == "nl" and lw in ("'t", "'s", "'k", "'n", "'m"):
+        mp = {"'t": (["@", "t"], 100), "'s": (["s"], 100), "'k": (["k"], 100), "'n": (["@", "n"], 100), "'m": (["@", "m"], 100)}
+        return [[mp[lw]]], {"syntax": 9}, "clitic"
 
     if allow_espeak and shutil.which("espeak-ng"):
         res = subprocess.run(["espeak-ng", "-q", "--ipa", "-v", "en-us", lw],
@@ -3218,9 +3572,9 @@ def text_to_word_syllables(m: BurdockModel, text: str, xsampa: str | None = None
         norm_toks = m.normalizer.normalize(text)
     else:
         norm_toks = []
-        pieces = re.findall(r"[a-zA-Z0-9]+(?:[-'][a-zA-Z0-9]+)*|\.\.\.|---|--|[.,!?;:\"'\u2014\u2026#]", m.rewriter.rewrite(text))
+        pieces = re.findall(r"'?[A-Za-z\u00C0-\u024F0-9]+(?:[-'][A-Za-z\u00C0-\u024F0-9]+)*|\.\.\.|---|--|[.,!?;:\"'\u2014\u2026#]", m.rewriter.rewrite(text))
         for pc in pieces:
-            if re.match(r"^[a-zA-Z0-9]", pc) or pc == "#":
+            if re.match(r"^'?[A-Za-z\u00C0-\u024F0-9]", pc) or pc == "#":
                 norm_toks.append({"raw": pc, "words": [pc], "sem": "word", "punct": None})
             elif norm_toks:
                 norm_toks[-1]["punct"] = pc
@@ -3229,7 +3583,10 @@ def text_to_word_syllables(m: BurdockModel, text: str, xsampa: str | None = None
     for nt in norm_toks:
         for wi, w in enumerate(nt["words"]):
             bw, hint = (w.split("_", 1)[0], w) if "_" in w else (w, None)
-            if "-" in bw and (m.hlex is None or m.hlex.lookup(bw.lower()) is None):
+            has_hy = ("-" in bw) and (m.hlex is None or m.hlex.lookup(bw.lower()) is None)
+            if has_hy and use_affix and m.affix is not None and m.affix.pronounce(bw.lower(), g2p=m.g2p if use_g2p else None) is not None:
+                has_hy = False
+            if has_hy:
                 parts = [p for p in bw.split("-") if p]
                 for pi, pt in enumerate(parts):
                     rtoks.append(pt)
@@ -3265,7 +3622,7 @@ def text_to_word_syllables(m: BurdockModel, text: str, xsampa: str | None = None
                         lts = [f"{c.lower()}_letter" for c in (ml.group(1) if ml else rtok) if c.isalpha()]
                         lsyls = []
                         for lt in lts:
-                            lv, _, _ = _pronounce_token(m, lt, canonical_id=lt, use_g2p=use_g2p, use_affix=use_affix)
+                            lv, _, _ = _pronounce_token(m, lt.split("_", 1)[0], canonical_id=lt, use_g2p=use_g2p, use_affix=use_affix)
                             if lv:
                                 lsyls.extend(lv[0][0])
                         if lsyls:
@@ -3301,9 +3658,9 @@ def text_to_word_syllables(m: BurdockModel, text: str, xsampa: str | None = None
                 vi = m.vsm.select(wid_hint, idx + 1, tmp_w, m.phonology, syntax_tag=fp)
             if vi is not None and 0 <= vi < len(vl):
                 ci = vi
-            elif tok == "a":
+            elif m.pack_cfg.lang == "en" and tok == "a":
                 ci = 1
-            elif tok == "the":
+            elif m.pack_cfg.lang == "en" and tok == "the":
                 nxt_ph = resolved[idx + 1][1][0][0][0][0] if idx + 1 < len(resolved) else ""
                 ci = 0 if m.phonology.get(nxt_ph, {}).get(10, 0) else 1
             bare[idx] = (tok, vl[ci])
@@ -3662,7 +4019,7 @@ def write_wav(path: Path, samples: np.ndarray, sr: int = 24000):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Phase-0 Pure-Python/NumPy Burdock TTS Runner")
+    ap = argparse.ArgumentParser(description="Pure-Python/NumPy Burdock TTS Runner")
     ap.add_argument("pack_dir", type=Path)
     ap.add_argument("burdock_dir", type=Path)
     ap.add_argument("--text", type=str, default="hello world")
@@ -3680,7 +4037,7 @@ def main():
     ap.add_argument("--no-normalize", action="store_true", help="Disable peak normalization")
     ap.add_argument("--no-mute-silences", action="store_true")
     ap.add_argument("--no-sb-split", action="store_true", help="Disable SBM0 multi-sentence splitting")
-    ap.add_argument("--no-affix", action="store_true", help="Disable affixes suffix rules")
+    ap.add_argument("--no-affix", action="store_true", help="Disable affixes rules")
     ap.add_argument("--no-g2p", action="store_true", help="Disable native G2P FST for OOV words")
     ap.add_argument("--no-stage-cd", action="store_true", help="Bypass Stage C & Stage D")
     ap.add_argument("--allow-espeak", action="store_true", help="Allow espeak-ng emergency fallback")

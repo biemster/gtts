@@ -192,6 +192,22 @@ Disassembly of `Vocaine` (`0x6953b0`, `0x692280`, `0x692540`, `0x692790`, `0x68b
 
 ---
 
-## 10. Next Target: Static C11 Port
+## 10. Multi-Language Packs (`nl-nl-x-multi` & 20-Op `CUBIC_INTERPOLATE` Graph)
 
-- Pack compiler exporting voice pack assets (`en_us.hlex.bin`, `en_morphology`, `.pb`, `.far`, `.fst`, `weights.bin`, `graph.json`) into a single aligned `mmap`-able binary pack, paired with a zero-dependency C11 engine (NEON/AVX2 SIMD) validated against `gtts.py`.
+Voice packs across `en-us`, `es-es`, `hi-in` (16 ops) and `nl-nl`, `fr-fr`, `ja-jp` (20 ops) share the same `burdock_model.params.pb` feature IDs and `VPACK01` container while differing in:
+
+- **Additional 20-Op Graph Operators (`nl-nl`, `fr-fr`, `ja-jp`):**
+  - `SPLIT` (`axis=0`, `NumSplits=3` on `SHAPE([F, 1, D])` to extract `F`), `RESHAPE` (`NewShape=[]` or `[-1, 1, 1]`), and `RANGE` (`start=0, limit=F, delta=5` / `delta=1`).
+  - **Stride-5 `c0` & `f0` Predictors:** Both `decoder_c0_predictor_lstm` and `decoder_f0_predictor_lstm` run at 5x downsampled steps (`RANGE(0, F, 5)`). `c0` emits `[ceil(F/5), 1, 5]`, reshaped to `[-1, 1, 1]` and sliced to `F`; `f0` emits `[ceil(F/5), 1, 1]` and upsamples to `F` via `CUSTOM:CUBIC_INTERPOLATE`.
+  - **`CUSTOM:CUBIC_INTERPOLATE` (`RegisterCubicInterpolate` @ `0x8df090`):** `Prepare` (`0x8de860`) validates `[T_in, 1, 1]` `FLOAT32` + 1D `INT32` target length `F`; `Invoke` (`0x8deb50`) fits a 1D `Eigen::Spline<float, 1>` (`Eigen::SplineFitting::Interpolate` with `degree = min(3, T_in - 1)`, `Eigen::KnotAveraging`, and `HouseholderQR`) on uniform `linspace(0, 1, T_in)` (`[1.0f]` if `T_in == 1`) and evaluates at uniform `linspace(0, 1, F)`.
+  - **`SPLIT_V` Tail:** Splits the 47-dim main RNN output into `46` (`c1..c39 + bap0..bap6`) + `1` (`vuv`), prepends `c0`, denormalizes via `MUL`/`ADD`, and concatenates `[mcep+bap(47), lf0(1), vuv(1)]`.
+- **`chive_model_fused.pb` & Pipeline Metadata:**
+  - Tensor bindings are resolved declaratively from `chive_model_fused.pb` (`f12` acoustic output, `f13` duration seconds output, `f14`/`f19`/`f21`/`f22` inputs) and `MODIFY_AND_ROUND_DURATIONS.outputs[1]` (`dur_frames_out`).
+  - Pipeline resources are parsed strictly from protobuf wire-type-2 strings (avoiding raw-byte regex collisions with varint length bytes) across `*.pipeline.pb` + `pipeline.pb`.
+  - `nl-nl-x-multi` specifics: 7 speakers (`bmh` default, `sr = 24000 Hz`, `pf_beta = 0.75`), `nl_nl.hlex.bin` (`67` symbols, `429,014` words), `46 + sil = 47` phonemes (`<= 64`, fits `uint64_t` bitmasks), no `HCM0` or `SAFT` morphology (`disambiguation_rules_nl_nl.pb` resolves standalone targets like `# -> hekje`), and prefix-based `affixes_params_nl_nl.pb` (`is_suffix == 0` for `'s-`, `'k-`).
+
+---
+
+## 11. Unified `VPACK01` Format & Static C11 Engine
+
+- `analyze_tflite.py --export-pack` compiles weights, graph (`20` opcodes + `RESHAPE` `NewShape` metadata), declarative `VpackMetaHdr` (`208` bytes including `lang[4]`), and pack assets into a single 64B-aligned `mmap`-able `.vpack` bundle for `gtts.c` (AVX2+FMA / NEON SIMD).
